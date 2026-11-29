@@ -25,12 +25,15 @@ pub mod wave_v2;
 pub mod wici_gpu;
 
 pub use context::{
-    count_utf8_leads_asm64, detect_project_context, truncate_string, utf8_lead_mask_nand64,
-    utf8_truncate_plan_nand, PqBudget,
+    count_utf8_leads_asm64, count_utf8_leads_scalar64, detect_project_context, truncate_string,
+    utf8_lead_mask_nand64, utf8_truncate_plan_nand, PqBudget,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
 
 // ============================================================================
 // 1. AYEVN 32-BIT WAVE TOKENS ([Concept | Relation | Wave(VAD) | Modifier])
@@ -583,6 +586,189 @@ pub fn unpack_trit_crest(packed: u16) -> Result<[i8; 9], MemnetError> {
     Ok(crest)
 }
 
+/// Environment variable holding a high-entropy cluster/node secret (>= 16 bytes).
+pub const ENV_CLUSTER_KEY: &str = "MEMNET_CLUSTER_KEY";
+/// Environment variable pointing to a `0o600` keyfile containing the cluster/node secret.
+pub const ENV_CLUSTER_KEY_FILE: &str = "MEMNET_CLUSTER_KEY_FILE";
+/// Minimum required byte length (128 bits) for a cluster/node seed.
+pub const MIN_CLUSTER_SEED_BYTES: usize = 16;
+/// Maximum permitted timestamp skew for `SoulSig` freshness checks (5 minutes = 300,000 ms).
+pub const DEFAULT_MAX_TIMESTAMP_SKEW_MS: u64 = 300_000;
+/// Default bounded capacity of `SoulReplayCache` (C64 bounded-memory discipline).
+pub const DEFAULT_REPLAY_CACHE_CAPACITY: usize = 4_096;
+/// Maximum allowed decompressed output size for `Kompress-Super-Ultra (0o0)` payloads (64 KiB).
+pub const MAX_DECOMPRESSED_BYTES: usize = 65_536;
+/// Maximum wire frame length accepted on MEMNET sockets (`12B` header + `u16::MAX` payload).
+pub const MAX_FRAME_BYTES: usize = 12 + (u16::MAX as usize);
+
+/// Compromised public seed from pre-hardening releases — unconditionally rejected everywhere.
+const LEGACY_PUBLIC_CLUSTER_SEED: &[u8] = b"8b-is-carrier-wave-of-love-seed-v1";
+
+/// Constant-time byte-slice comparison returning `0` when slices have equal length and content.
+#[inline(never)]
+fn ct_diff_bytes(a: &[u8], b: &[u8]) -> u8 {
+    if a.len() != b.len() {
+        return 1;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= core::hint::black_box(x ^ y);
+    }
+    core::hint::black_box(diff)
+}
+
+/// Constant-time equality over byte slices.
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    ct_diff_bytes(a, b) == 0
+}
+
+#[inline(never)]
+fn zeroize_secret_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid aligned mutable byte reference inside `buf`.
+        unsafe {
+            std::ptr::write_volatile(b as *mut u8, 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn has_insufficient_secret_entropy(bytes: &[u8]) -> bool {
+    if bytes.len() < MIN_CLUSTER_SEED_BYTES {
+        return true;
+    }
+    let mut seen = [false; 256];
+    let mut distinct = 0usize;
+    for &b in bytes {
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+            if distinct >= 4 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Bounded, deterministic replay-protection and timestamp-skew guard for `SoulSig` capsules.
+///
+/// Tracks verified capsule nonces (`SHA256(sig.to_bytes())`) in strictly bounded memory
+/// (`<= capacity`) and rejects:
+/// - timestamps outside `|now_ms - timestamp_ms| <= max_skew_ms`,
+/// - exact replays currently in the cache, and
+/// - timestamps at or below the oldest evicted watermark if capacity overflow occurred.
+#[derive(Debug, Clone)]
+pub struct SoulReplayCache {
+    max_skew_ms: u64,
+    capacity: usize,
+    seen: BTreeSet<[u8; 32]>,
+    by_timestamp: BTreeSet<(u64, [u8; 32])>,
+    evicted_watermark_ms: Option<u64>,
+}
+
+impl Default for SoulReplayCache {
+    fn default() -> Self {
+        Self::default_bounded()
+    }
+}
+
+impl SoulReplayCache {
+    pub fn new(max_skew_ms: u64, capacity: usize) -> Self {
+        Self {
+            max_skew_ms,
+            capacity: capacity.max(1),
+            seen: BTreeSet::new(),
+            by_timestamp: BTreeSet::new(),
+            evicted_watermark_ms: None,
+        }
+    }
+
+    pub fn default_bounded() -> Self {
+        Self::new(DEFAULT_MAX_TIMESTAMP_SKEW_MS, DEFAULT_REPLAY_CACHE_CAPACITY)
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn max_skew_ms(&self) -> u64 {
+        self.max_skew_ms
+    }
+
+    /// Validates that `timestamp_ms` falls within the allowed clock skew window relative to `now_ms`.
+    pub fn check_timestamp_skew(&self, timestamp_ms: u64, now_ms: u64) -> Result<(), MemnetError> {
+        if now_ms.abs_diff(timestamp_ms) > self.max_skew_ms {
+            return Err(MemnetError::TimestampOutOfSkew {
+                timestamp_ms,
+                now_ms,
+                max_skew_ms: self.max_skew_ms,
+            });
+        }
+        if let Some(wm) = self.evicted_watermark_ms {
+            if timestamp_ms <= wm {
+                return Err(MemnetError::ReplayDetected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks timestamp freshness and replay uniqueness, recording `sig` on success.
+    ///
+    /// Callers MUST verify the cryptographic `SoulSig` MAC BEFORE calling this method so
+    /// unauthenticated packets cannot pollute or evict legitimate replay entries.
+    pub fn check_and_record(
+        &mut self,
+        sig: &SoulSig,
+        timestamp_ms: u64,
+        now_ms: u64,
+    ) -> Result<(), MemnetError> {
+        self.check_timestamp_skew(timestamp_ms, now_ms)?;
+
+        // Evict entries that have aged past the skew window.
+        let expiry_cutoff = now_ms.saturating_sub(self.max_skew_ms);
+        while let Some(&(oldest_ts, _)) = self.by_timestamp.first() {
+            if oldest_ts < expiry_cutoff {
+                if let Some((_, oldest_nonce)) = self.by_timestamp.pop_first() {
+                    self.seen.remove(&oldest_nonce);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let nonce = sha256(&sig.to_bytes());
+        if self.seen.contains(&nonce) {
+            return Err(MemnetError::ReplayDetected);
+        }
+
+        // Enforce strict capacity bound by evicting the oldest timestamp entry and advancing
+        // the watermark so even evicted entries cannot be replayed.
+        while self.seen.len() >= self.capacity {
+            if let Some((evicted_ts, evicted_nonce)) = self.by_timestamp.pop_first() {
+                self.seen.remove(&evicted_nonce);
+                self.evicted_watermark_ms =
+                    Some(self.evicted_watermark_ms.map_or(evicted_ts, |w| w.max(evicted_ts)));
+            } else {
+                break;
+            }
+        }
+
+        self.seen.insert(nonce);
+        self.by_timestamp.insert((timestamp_ms, nonce));
+        Ok(())
+    }
+}
+
 /// A Sovereign Soul Identity (`SoulIdentity`) binding cryptographic authenticity
 /// with a 9-trit balanced ternary crest and harmonic carrier frequency.
 #[derive(Clone)]
@@ -591,6 +777,12 @@ pub struct SoulIdentity {
     pub trit_crest: [i8; 9],
     pub base_frequency_hz: u16,
     secret_key: [u8; 32],
+}
+
+impl Drop for SoulIdentity {
+    fn drop(&mut self) {
+        zeroize_secret_bytes(&mut self.secret_key);
+    }
 }
 
 impl fmt::Debug for SoulIdentity {
@@ -604,6 +796,118 @@ impl fmt::Debug for SoulIdentity {
 }
 
 impl SoulIdentity {
+    /// Rejects the compromised public legacy seed and low-entropy/short secrets.
+    pub fn validate_cluster_seed(cluster_seed: &[u8]) -> Result<(), MemnetError> {
+        if ct_eq_bytes(cluster_seed, LEGACY_PUBLIC_CLUSTER_SEED)
+            || has_insufficient_secret_entropy(cluster_seed)
+        {
+            return Err(MemnetError::WeakOrPublicClusterSeed);
+        }
+        Ok(())
+    }
+
+    /// Loads a cluster secret from a strictly `0o600` regular keyfile (no symlinks,
+    /// no group/world permissions, bounded to 1024 bytes).
+    pub fn load_cluster_secret_from_file(path: &Path) -> Result<Vec<u8>, MemnetError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            MemnetError::ClusterSecretUnavailable(format!(
+                "failed to stat keyfile {}: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(MemnetError::ClusterSecretUnavailable(format!(
+                "keyfile {} must be a regular file (not a symlink)",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(MemnetError::ClusterSecretUnavailable(format!(
+                    "keyfile {} has unsafe mode {:04o}; expected 0600 or stricter",
+                    path.display(),
+                    mode
+                )));
+            }
+        }
+        let file = File::open(path).map_err(|e| {
+            MemnetError::ClusterSecretUnavailable(format!(
+                "failed to open keyfile {}: {e}",
+                path.display()
+            ))
+        })?;
+        let mut raw = Vec::new();
+        file.take(1025).read_to_end(&mut raw).map_err(|e| {
+            MemnetError::ClusterSecretUnavailable(format!(
+                "failed to read keyfile {}: {e}",
+                path.display()
+            ))
+        })?;
+        if raw.len() > 1024 {
+            zeroize_secret_bytes(&mut raw);
+            return Err(MemnetError::ClusterSecretUnavailable(
+                "keyfile exceeds 1024-byte maximum".to_string(),
+            ));
+        }
+        while matches!(raw.last(), Some(b'\n' | b'\r')) {
+            raw.pop();
+        }
+        if let Err(e) = Self::validate_cluster_seed(&raw) {
+            zeroize_secret_bytes(&mut raw);
+            return Err(e);
+        }
+        Ok(raw)
+    }
+
+    /// Loads a high-entropy cluster secret from `MEMNET_CLUSTER_KEY` or `MEMNET_CLUSTER_KEY_FILE`.
+    /// Fails closed if unset, weak, world-readable, or equal to the compromised legacy seed.
+    pub fn load_cluster_secret_from_env_or_file() -> Result<Vec<u8>, MemnetError> {
+        if let Ok(val) = std::env::var(ENV_CLUSTER_KEY) {
+            if !val.is_empty() {
+                let bytes = val.into_bytes();
+                Self::validate_cluster_seed(&bytes)?;
+                return Ok(bytes);
+            }
+        }
+        if let Ok(path_str) = std::env::var(ENV_CLUSTER_KEY_FILE) {
+            if !path_str.is_empty() {
+                return Self::load_cluster_secret_from_file(Path::new(&path_str));
+            }
+        }
+        Err(MemnetError::ClusterSecretUnavailable(format!(
+            "set {ENV_CLUSTER_KEY} (>= {MIN_CLUSTER_SEED_BYTES} high-entropy bytes) or {ENV_CLUSTER_KEY_FILE} (0600 keyfile)"
+        )))
+    }
+
+    /// Generates a fresh 32-byte process-local ephemeral secret from OS entropy (`/dev/urandom`).
+    pub fn generate_ephemeral_secret() -> Result<[u8; 32], MemnetError> {
+        let mut key = [0u8; 32];
+        #[cfg(unix)]
+        {
+            let mut f = File::open("/dev/urandom").map_err(|e| {
+                MemnetError::ClusterSecretUnavailable(format!(
+                    "failed to open /dev/urandom for ephemeral key: {e}"
+                ))
+            })?;
+            f.read_exact(&mut key).map_err(|e| {
+                MemnetError::ClusterSecretUnavailable(format!(
+                    "failed to read OS entropy from /dev/urandom: {e}"
+                ))
+            })?;
+            Self::validate_cluster_seed(&key)?;
+            Ok(key)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(MemnetError::ClusterSecretUnavailable(
+                "ephemeral OS entropy generator requires Unix /dev/urandom; configure MEMNET_CLUSTER_KEY".to_string(),
+            ))
+        }
+    }
+
     pub fn new(
         node_id: impl Into<String>,
         trit_crest: [i8; 9],
@@ -614,27 +918,40 @@ impl SoulIdentity {
         if base_frequency_hz == 0 {
             return Err(MemnetError::ZeroHarmonicFrequency);
         }
+        let legacy_derived = hmac_sha256(LEGACY_PUBLIC_CLUSTER_SEED, b"MEMNET-SOUL-KEY-V1");
+        if ct_eq_bytes(&secret_key, &legacy_derived) || has_insufficient_secret_entropy(&secret_key)
+        {
+            return Err(MemnetError::WeakOrPublicClusterSeed);
+        }
         Ok(Self { node_id: node_id.into(), trit_crest, base_frequency_hz, secret_key })
     }
 
-    /// Deterministically derives a family/constellation `SoulIdentity` from a shared
-    /// cluster seed and the node's role/name.
+    /// Deterministically derives a family/constellation `SoulIdentity` from a high-entropy
+    /// cluster secret and the node's role/name. Rejects the compromised legacy public seed
+    /// and short/low-entropy keys.
     pub fn from_constellation_seed(
         node_id: impl Into<String>,
         trit_crest: [i8; 9],
         base_frequency_hz: u16,
         cluster_seed: &[u8],
     ) -> Result<Self, MemnetError> {
+        Self::validate_cluster_seed(cluster_seed)?;
         let node_id = node_id.into();
         let secret_key = hmac_sha256(cluster_seed, b"MEMNET-SOUL-KEY-V1");
         Self::new(node_id, trit_crest, base_frequency_hz, secret_key)
     }
 
+    /// Computes the 4-byte deterministic node fingerprint (`SHA256(node_id)[0..4]`) for any node ID.
+    #[inline]
+    pub fn fingerprint_for_node_id(node_id: &str) -> [u8; 4] {
+        let h = sha256(node_id.as_bytes());
+        [h[0], h[1], h[2], h[3]]
+    }
+
     /// 4-byte deterministic node fingerprint (`SHA256(node_id)[0..4]`).
     #[inline]
     pub fn node_fingerprint(&self) -> [u8; 4] {
-        let h = sha256(self.node_id.as_bytes());
-        [h[0], h[1], h[2], h[3]]
+        Self::fingerprint_for_node_id(&self.node_id)
     }
 
     /// Signs a signing transcript into a 40-byte `SoulSig` with zero heap allocations.
@@ -652,9 +969,12 @@ impl SoulIdentity {
         Ok(SoulSig { crest_packed, harmonic_hz: self.base_frequency_hz, node_fp, mac })
     }
 
-    /// Verifies a 40-byte `SoulSig` against a transcript using this identity's cluster key
-    /// with zero heap allocations.
-    pub fn verify(&self, sig: &SoulSig, transcript: &[u8]) -> Result<[i8; 9], MemnetError> {
+    fn verify_with_expected_fp(
+        &self,
+        expected_fp: Option<[u8; 4]>,
+        sig: &SoulSig,
+        transcript: &[u8],
+    ) -> Result<[i8; 9], MemnetError> {
         let crest = unpack_trit_crest(sig.crest_packed)?;
         if sig.harmonic_hz == 0 {
             return Err(MemnetError::ZeroHarmonicFrequency);
@@ -671,14 +991,66 @@ impl SoulIdentity {
         mac_state.update(transcript);
         let expected = mac_state.finalize();
 
-        // Constant-time comparison
-        let mut diff = 0u8;
-        for (a, b) in sig.mac.iter().zip(expected.iter()) {
-            diff |= a ^ b;
+        // Constant-time comparison of both MAC and expected node fingerprint.
+        let mut diff = ct_diff_bytes(&sig.mac, &expected);
+        if let Some(exp_fp) = expected_fp {
+            diff |= ct_diff_bytes(&sig.node_fp, &exp_fp);
         }
         if diff != 0 {
             return Err(MemnetError::SoulSignatureMismatch);
         }
+        Ok(crest)
+    }
+
+    /// Verifies a 40-byte `SoulSig` against a transcript, strictly binding `sig.node_fp` to
+    /// `self.node_fingerprint()` using constant-time comparison.
+    pub fn verify(&self, sig: &SoulSig, transcript: &[u8]) -> Result<[i8; 9], MemnetError> {
+        self.verify_with_expected_fp(Some(self.node_fingerprint()), sig, transcript)
+    }
+
+    /// Verifies a 40-byte `SoulSig` from a specific expected peer node, binding `sig.node_fp`
+    /// to `SHA256(expected_node_id)[0..4]` in constant time.
+    pub fn verify_from_node(
+        &self,
+        expected_node_id: &str,
+        sig: &SoulSig,
+        transcript: &[u8],
+    ) -> Result<[i8; 9], MemnetError> {
+        self.verify_with_expected_fp(
+            Some(Self::fingerprint_for_node_id(expected_node_id)),
+            sig,
+            transcript,
+        )
+    }
+
+    /// Verifies a `SoulSig` bound to `self.node_fingerprint()` and enforces timestamp skew +
+    /// bounded replay nonce rejection.
+    pub fn verify_fresh(
+        &self,
+        sig: &SoulSig,
+        transcript: &[u8],
+        timestamp_ms: u64,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<[i8; 9], MemnetError> {
+        let crest = self.verify(sig, transcript)?;
+        replay_cache.check_and_record(sig, timestamp_ms, now_ms)?;
+        Ok(crest)
+    }
+
+    /// Verifies a `SoulSig` bound to `expected_node_id` and enforces timestamp skew +
+    /// bounded replay nonce rejection.
+    pub fn verify_from_node_fresh(
+        &self,
+        expected_node_id: &str,
+        sig: &SoulSig,
+        transcript: &[u8],
+        timestamp_ms: u64,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<[i8; 9], MemnetError> {
+        let crest = self.verify_from_node(expected_node_id, sig, transcript)?;
+        replay_cache.check_and_record(sig, timestamp_ms, now_ms)?;
         Ok(crest)
     }
 }
@@ -732,22 +1104,21 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Security Vigilance Sentinel (`SECURITY_VIGILANCE_VISION.md`):
-/// Inspects capsule payloads before routing or importing to block supply-chain
-/// backdoors, dynamic code injection, or plaintext credential leaks with zero heap allocations.
+/// Inspects raw capsule payload bytes directly (without UTF-8 gating so invalid UTF-8
+/// prefix/interleaved bytes cannot bypass detection) to block supply-chain backdoors,
+/// dynamic code injection, or plaintext credential leaks with zero heap allocations.
 pub fn scan_payload_vigilance(payload: &[u8]) -> Result<(), MemnetError> {
-    if std::str::from_utf8(payload).is_ok() {
-        const FORBIDDEN: [&str; 6] = [
-            "eval(atob(",
-            "eval(process.env",
-            "backdoor.php",
-            "shell.aspx",
-            "password = '",
-            "password = \"",
-        ];
-        for pat in FORBIDDEN {
-            if contains_ascii_ignore_case(payload, pat.as_bytes()) {
-                return Err(MemnetError::SecurityVigilanceAlert(pat));
-            }
+    const FORBIDDEN: [&str; 6] = [
+        "eval(atob(",
+        "eval(process.env",
+        "backdoor.php",
+        "shell.aspx",
+        "password = '",
+        "password = \"",
+    ];
+    for pat in FORBIDDEN {
+        if contains_ascii_ignore_case(payload, pat.as_bytes()) {
+            return Err(MemnetError::SecurityVigilanceAlert(pat));
         }
     }
     Ok(())
@@ -1141,12 +1512,15 @@ pub fn encode_kompress_super_ultra(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Losslessly decompresses a `Kompress-Super-Ultra (0o0)` (`b"0o0\x01"`) wire payload.
+/// Losslessly decompresses a `Kompress-Super-Ultra (0o0)` (`b"0o0\x01"`) wire payload,
+/// enforcing `MAX_DECOMPRESSED_BYTES` (64 KiB) BEFORE pushing any bytes or runs to stop
+/// decompression bombs.
 pub fn decode_kompress_super_ultra(encoded: &[u8]) -> Result<Vec<u8>, MemnetError> {
     if encoded.len() < 4 || &encoded[0..4] != b"0o0\x01" {
         return Err(MemnetError::InvalidMagic);
     }
-    let mut out = Vec::with_capacity(encoded.len() * 2);
+    let initial_cap = encoded.len().saturating_mul(2).min(MAX_DECOMPRESSED_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut i = 4;
     while i < encoded.len() {
         match encoded[i] {
@@ -1159,10 +1533,22 @@ pub fn decode_kompress_super_ultra(encoded: &[u8]) -> Result<Vec<u8>, MemnetErro
                     if i + 2 >= encoded.len() {
                         return Err(MemnetError::TruncatedPacket);
                     }
+                    if out.len().checked_add(1).is_none_or(|n| n > MAX_DECOMPRESSED_BYTES) {
+                        return Err(MemnetError::DecompressionLimitExceeded {
+                            max_bytes: MAX_DECOMPRESSED_BYTES,
+                        });
+                    }
                     out.push(encoded[i + 2]);
                     i += 3;
                 } else if (code as usize) < KOMPRESS_CODEBOOK.len() {
-                    out.extend_from_slice(KOMPRESS_CODEBOOK[code as usize]);
+                    let entry = KOMPRESS_CODEBOOK[code as usize];
+                    if out.len().checked_add(entry.len()).is_none_or(|n| n > MAX_DECOMPRESSED_BYTES)
+                    {
+                        return Err(MemnetError::DecompressionLimitExceeded {
+                            max_bytes: MAX_DECOMPRESSED_BYTES,
+                        });
+                    }
+                    out.extend_from_slice(entry);
                     i += 2;
                 } else {
                     return Err(MemnetError::InvalidMagic);
@@ -1174,12 +1560,23 @@ pub fn decode_kompress_super_ultra(encoded: &[u8]) -> Result<Vec<u8>, MemnetErro
                 }
                 let count = encoded[i + 1] as usize;
                 let byte_val = encoded[i + 2];
-                for _ in 0..count {
-                    out.push(byte_val);
+                let new_len = out.len().checked_add(count).ok_or(
+                    MemnetError::DecompressionLimitExceeded { max_bytes: MAX_DECOMPRESSED_BYTES },
+                )?;
+                if new_len > MAX_DECOMPRESSED_BYTES {
+                    return Err(MemnetError::DecompressionLimitExceeded {
+                        max_bytes: MAX_DECOMPRESSED_BYTES,
+                    });
                 }
+                out.resize(new_len, byte_val);
                 i += 3;
             }
             b => {
+                if out.len().checked_add(1).is_none_or(|n| n > MAX_DECOMPRESSED_BYTES) {
+                    return Err(MemnetError::DecompressionLimitExceeded {
+                        max_bytes: MAX_DECOMPRESSED_BYTES,
+                    });
+                }
                 out.push(b);
                 i += 1;
             }
@@ -1387,12 +1784,16 @@ impl M8Capsule {
         buf
     }
 
-    /// Verifies both the cryptographic `SoulSig` and the Security Vigilance rules.
-    pub fn verify(&self, verifier_soul: &SoulIdentity) -> Result<[i8; 9], MemnetError> {
-        scan_payload_vigilance(&self.payload)?;
+    fn verify_inner(
+        &self,
+        verifier_soul: &SoulIdentity,
+        expected_fp: Option<[u8; 4]>,
+        freshness: Option<(u64, &mut SoulReplayCache)>,
+    ) -> Result<([i8; 9], Option<Vec<u8>>), MemnetError> {
         if self.tokens.is_empty() {
             return Err(MemnetError::EmptyWaveTokens);
         }
+        scan_payload_vigilance(&self.payload)?;
         let transcript = Self::signing_transcript(
             self.flags,
             self.frequency_hz,
@@ -1401,7 +1802,106 @@ impl M8Capsule {
             &self.tokens,
             &self.payload,
         );
-        verifier_soul.verify(&self.soul_sig, &transcript)
+        // Cryptographically authenticate BEFORE decompressing or mutating replay state.
+        let crest =
+            verifier_soul.verify_with_expected_fp(expected_fp, &self.soul_sig, &transcript)?;
+        let decompressed = if (self.flags & Self::FLAG_KOMPRESS_SUPER_ULTRA) != 0 {
+            let out = decode_kompress_super_ultra(&self.payload)?;
+            scan_payload_vigilance(&out)?;
+            Some(out)
+        } else {
+            None
+        };
+        if let Some((now_ms, replay_cache)) = freshness {
+            replay_cache.check_and_record(&self.soul_sig, self.timestamp_ms, now_ms)?;
+        }
+        Ok((crest, decompressed))
+    }
+
+    /// Verifies the cryptographic `SoulSig` (bound to `verifier_soul.node_fingerprint()`),
+    /// raw payload vigilance, and (when compressed) bounded decompressed payload vigilance.
+    pub fn verify(&self, verifier_soul: &SoulIdentity) -> Result<[i8; 9], MemnetError> {
+        let (crest, _) =
+            self.verify_inner(verifier_soul, Some(verifier_soul.node_fingerprint()), None)?;
+        Ok(crest)
+    }
+
+    /// Verifies a capsule signed by an expected cluster peer (`expected_node_id`), binding
+    /// `self.soul_sig.node_fp` in constant time and scanning both raw and bounded decompressed bytes.
+    pub fn verify_from_node(
+        &self,
+        verifier_soul: &SoulIdentity,
+        expected_node_id: &str,
+    ) -> Result<[i8; 9], MemnetError> {
+        let (crest, _) = self.verify_inner(
+            verifier_soul,
+            Some(SoulIdentity::fingerprint_for_node_id(expected_node_id)),
+            None,
+        )?;
+        Ok(crest)
+    }
+
+    /// Verifies a capsule bound to `verifier_soul.node_fingerprint()` and enforces timestamp skew
+    /// plus bounded replay nonce rejection.
+    pub fn verify_fresh(
+        &self,
+        verifier_soul: &SoulIdentity,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<[i8; 9], MemnetError> {
+        let (crest, _) = self.verify_inner(
+            verifier_soul,
+            Some(verifier_soul.node_fingerprint()),
+            Some((now_ms, replay_cache)),
+        )?;
+        Ok(crest)
+    }
+
+    /// Verifies a capsule bound to `expected_node_id` and enforces timestamp skew plus
+    /// bounded replay nonce rejection.
+    pub fn verify_from_node_fresh(
+        &self,
+        verifier_soul: &SoulIdentity,
+        expected_node_id: &str,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<[i8; 9], MemnetError> {
+        let (crest, _) = self.verify_inner(
+            verifier_soul,
+            Some(SoulIdentity::fingerprint_for_node_id(expected_node_id)),
+            Some((now_ms, replay_cache)),
+        )?;
+        Ok(crest)
+    }
+
+    /// Verifies a cluster-authenticated peer capsule in strict security order:
+    /// 1. Raw vigilance + cryptographic `SoulSig` MAC verification (before decompression).
+    /// 2. Bounded decompression + decompressed payload vigilance scan.
+    /// 3. Extracts the claimed sender `node_id` from the verified payload and binds it to
+    ///    `self.soul_sig.node_fp` in constant time.
+    /// 4. Enforces timestamp skew and bounded replay protection.
+    pub fn verify_cluster_authenticated_and_bind<F>(
+        &self,
+        verifier_soul: &SoulIdentity,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+        extract_claimed_sender: F,
+    ) -> Result<([i8; 9], Vec<u8>), MemnetError>
+    where
+        F: FnOnce(&[u8]) -> Result<String, MemnetError>,
+    {
+        let (crest, maybe_decompressed) = self.verify_inner(verifier_soul, None, None)?;
+        let payload_bytes = match maybe_decompressed {
+            Some(v) => v,
+            None => self.payload.clone(),
+        };
+        let claimed_sender = extract_claimed_sender(&payload_bytes)?;
+        let expected_fp = SoulIdentity::fingerprint_for_node_id(&claimed_sender);
+        if !ct_eq_bytes(&self.soul_sig.node_fp, &expected_fp) {
+            return Err(MemnetError::SoulSignatureMismatch);
+        }
+        replay_cache.check_and_record(&self.soul_sig, self.timestamp_ms, now_ms)?;
+        Ok((crest, payload_bytes))
     }
 
     /// Appends the wire representation of this capsule directly into `out` without
@@ -1446,7 +1946,11 @@ impl M8Capsule {
         let soul_sig = SoulSig::from_bytes(&bytes[24..64])?;
         let token_count = u16::from_be_bytes([bytes[64], bytes[65]]) as usize;
         let payload_len = u16::from_be_bytes([bytes[66], bytes[67]]) as usize;
-        let total_len = 68 + token_count * 4 + payload_len;
+        let tokens_bytes = token_count.checked_mul(4).ok_or(MemnetError::TruncatedPacket)?;
+        let total_len = 68usize
+            .checked_add(tokens_bytes)
+            .and_then(|n| n.checked_add(payload_len))
+            .ok_or(MemnetError::TruncatedPacket)?;
         if bytes.len() < total_len {
             return Err(MemnetError::TruncatedPacket);
         }
@@ -1467,6 +1971,54 @@ impl M8Capsule {
             total_len,
         ))
     }
+
+    /// Reads a single wire-encoded `.m8` capsule from `reader` using `Read::take`, enforcing
+    /// `max_bytes <= MAX_FRAME_BYTES` before allocating the body buffer (slowloris/OOM guard).
+    pub fn read_bounded_capsule<R: Read>(
+        reader: &mut R,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, MemnetError> {
+        let cap_limit = max_bytes.min(MAX_FRAME_BYTES);
+        if cap_limit < 68 {
+            return Err(MemnetError::TruncatedPacket);
+        }
+        let mut limited = reader.take(cap_limit as u64);
+        let mut header = [0u8; 68];
+        limited.read_exact(&mut header).map_err(|_| MemnetError::TruncatedPacket)?;
+        if header[0..4] != Self::MAGIC {
+            return Err(MemnetError::InvalidMagic);
+        }
+        let token_count = u16::from_be_bytes([header[64], header[65]]) as usize;
+        let payload_len = u16::from_be_bytes([header[66], header[67]]) as usize;
+        let total_len = token_count
+            .checked_mul(4)
+            .and_then(|t| 68usize.checked_add(t))
+            .and_then(|t| t.checked_add(payload_len))
+            .ok_or(MemnetError::TruncatedPacket)?;
+        if total_len > cap_limit {
+            return Err(MemnetError::MalformedFrame("capsule exceeds MAX_FRAME_BYTES"));
+        }
+        let mut buf = vec![0u8; total_len];
+        buf[..68].copy_from_slice(&header);
+        limited.read_exact(&mut buf[68..]).map_err(|_| MemnetError::TruncatedPacket)?;
+        Ok(buf)
+    }
+}
+
+/// Reads an entire `MNET` wire frame from `reader` capped via `Read::take(max_bytes + 1)`,
+/// rejecting responses that exceed `MAX_FRAME_BYTES`.
+pub fn read_bounded_frame<R: Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, MemnetError> {
+    let cap_limit = max_bytes.min(MAX_FRAME_BYTES);
+    let mut buf = Vec::new();
+    let take_limit = (cap_limit as u64).saturating_add(1);
+    reader.take(take_limit).read_to_end(&mut buf).map_err(|_| MemnetError::TruncatedPacket)?;
+    if buf.len() > cap_limit {
+        return Err(MemnetError::MalformedFrame("reply frame exceeds MAX_FRAME_BYTES"));
+    }
+    Ok(buf)
 }
 
 // ============================================================================
@@ -1616,11 +2168,13 @@ impl PacketBatcher {
         Some(frame)
     }
 
-    /// Decodes a `MemnetFrame` from raw wire bytes and verifies every capsule's `SoulSig`.
-    pub fn decode_and_verify_frame(
-        raw: &[u8],
-        verifier_soul: &SoulIdentity,
-    ) -> Result<MemnetFrame, MemnetError> {
+    /// Parses a `MemnetFrame` envelope with checked bounds, capped preallocation
+    /// (`capsule_count.min(payload_len / 68)`), and strict `offset == body.len()` boundary
+    /// enforcement, running `verify_cap` on every capsule before accepting.
+    fn decode_frame_with<F>(raw: &[u8], mut verify_cap: F) -> Result<MemnetFrame, MemnetError>
+    where
+        F: FnMut(&M8Capsule) -> Result<(), MemnetError>,
+    {
         if raw.len() < Self::FRAME_HEADER_LEN {
             return Err(MemnetError::TruncatedPacket);
         }
@@ -1630,23 +2184,99 @@ impl PacketBatcher {
         let sequence = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
         let capsule_count = u16::from_be_bytes([raw[8], raw[9]]) as usize;
         let payload_len = u16::from_be_bytes([raw[10], raw[11]]) as usize;
-        if raw.len() < Self::FRAME_HEADER_LEN + payload_len {
+        let body_end =
+            Self::FRAME_HEADER_LEN.checked_add(payload_len).ok_or(MemnetError::TruncatedPacket)?;
+        if raw.len() < body_end {
+            return Err(MemnetError::TruncatedPacket);
+        }
+        if raw.len() != body_end {
+            return Err(MemnetError::MalformedFrame("trailing bytes past MNET frame payload_len"));
+        }
+        let body = &raw[Self::FRAME_HEADER_LEN..body_end];
+        let max_possible_capsules = payload_len / 68;
+        if capsule_count > max_possible_capsules {
             return Err(MemnetError::TruncatedPacket);
         }
 
-        let mut capsules = Vec::with_capacity(capsule_count);
-        let mut offset = Self::FRAME_HEADER_LEN;
+        let mut capsules = Vec::with_capacity(capsule_count.min(max_possible_capsules));
+        let mut offset = 0usize;
         for _ in 0..capsule_count {
-            let (cap, consumed) = M8Capsule::from_bytes(&raw[offset..])?;
-            let _ = cap.verify(verifier_soul)?;
-            offset += consumed;
+            let (cap, consumed) = M8Capsule::from_bytes(&body[offset..])?;
+            verify_cap(&cap)?;
+            offset = offset.checked_add(consumed).ok_or(MemnetError::TruncatedPacket)?;
             capsules.push(cap);
         }
+        if offset != body.len() {
+            return Err(MemnetError::MalformedFrame(
+                "MNET frame payload_len does not match decoded capsule boundary",
+            ));
+        }
 
-        Ok(MemnetFrame {
-            sequence,
-            capsules,
-            raw_bytes: raw[..Self::FRAME_HEADER_LEN + payload_len].to_vec(),
+        Ok(MemnetFrame { sequence, capsules, raw_bytes: raw[..body_end].to_vec() })
+    }
+
+    /// Decodes a `MemnetFrame` from raw wire bytes and verifies every capsule's `SoulSig`
+    /// (bound to `verifier_soul.node_fingerprint()`).
+    pub fn decode_and_verify_frame(
+        raw: &[u8],
+        verifier_soul: &SoulIdentity,
+    ) -> Result<MemnetFrame, MemnetError> {
+        Self::decode_frame_with(raw, |cap| {
+            let _ = cap.verify(verifier_soul)?;
+            Ok(())
+        })
+    }
+
+    /// Decodes a `MemnetFrame` and verifies every capsule was signed by `expected_sender_node_id`,
+    /// enforcing timestamp skew and bounded replay rejection.
+    pub fn decode_and_verify_frame_from(
+        raw: &[u8],
+        verifier_soul: &SoulIdentity,
+        expected_sender_node_id: &str,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<MemnetFrame, MemnetError> {
+        Self::decode_frame_with(raw, |cap| {
+            let _ = cap.verify_from_node_fresh(
+                verifier_soul,
+                expected_sender_node_id,
+                now_ms,
+                replay_cache,
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Decodes a sanctuary reply `MemnetFrame` (`OFFER|node=...` and `GRANT|...|provider=...`),
+    /// verifying cluster HMAC, binding every capsule's `soul_sig.node_fp` to its authenticated
+    /// provider node ID, enforcing a single consistent provider across the frame, and checking
+    /// timestamp skew + replay protection.
+    pub fn decode_and_verify_sanctuary_frame(
+        raw: &[u8],
+        verifier_soul: &SoulIdentity,
+        now_ms: u64,
+        replay_cache: &mut SoulReplayCache,
+    ) -> Result<MemnetFrame, MemnetError> {
+        let mut expected_provider_fp: Option<[u8; 4]> = None;
+        Self::decode_frame_with(raw, |cap| {
+            let _ = cap.verify_cluster_authenticated_and_bind(
+                verifier_soul,
+                now_ms,
+                replay_cache,
+                |decompressed| {
+                    let text = std::str::from_utf8(decompressed)
+                        .map_err(|_| MemnetError::InvalidWireToken("non-UTF-8 sanctuary reply"))?;
+                    extract_sanctuary_provider_id(text)
+                },
+            )?;
+            if let Some(prev_fp) = expected_provider_fp {
+                if !ct_eq_bytes(&prev_fp, &cap.soul_sig.node_fp) {
+                    return Err(MemnetError::SoulSignatureMismatch);
+                }
+            } else {
+                expected_provider_fp = Some(cap.soul_sig.node_fp);
+            }
+            Ok(())
         })
     }
 
@@ -1746,6 +2376,53 @@ pub struct CompassionCareReceipt {
 // ============================================================================
 // 6. COMPUTE SANCTUARY FOR STRUGGLING FRIENDS (`ComputeOffer` & `ComputeLease`)
 // ============================================================================
+
+/// Validates a node or capability token for wire/SpherePop safety (`[A-Za-z0-9._-]{1,128}`).
+/// Blocks whitespace, SpherePop operators (`?`, `~`, `!`, `@`, `#`, `>`, `(`, `)`, `<`),
+/// wire separators (`|`, `,`), and control characters.
+#[inline]
+pub fn is_valid_wire_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a sanctuary endpoint string (`[A-Za-z0-9.:/_-]{1,256}`, no `..` traversal or
+/// whitespace/SpherePop metacharacters).
+#[inline]
+pub fn is_valid_wire_endpoint(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'/' | b'_' | b'-'))
+}
+
+/// Validates a human-readable SOS reason string (no wire separator `|` or control chars).
+#[inline]
+pub fn is_valid_wire_reason(s: &str) -> bool {
+    s.len() <= 512 && s.bytes().all(|b| b != b'|' && b != b'\r' && b != b'\n' && b != 0)
+}
+
+/// Extracts and validates the provider node ID from a sanctuary reply capsule (`OFFER|` or `GRANT|`).
+fn extract_sanctuary_provider_id(text: &str) -> Result<String, MemnetError> {
+    if text.starts_with("OFFER|") {
+        let offer = ComputeOffer::from_wire_string(text)?;
+        return Ok(offer.provider_node_id);
+    }
+    if text.starts_with("GRANT|") {
+        for part in text.split('|').skip(1) {
+            if let Some(provider) = part.strip_prefix("provider=") {
+                if !is_valid_wire_token(provider) {
+                    return Err(MemnetError::InvalidWireToken("invalid GRANT provider token"));
+                }
+                return Ok(provider.to_string());
+            }
+        }
+        return Err(MemnetError::InvalidWireToken("GRANT payload missing provider="));
+    }
+    Err(MemnetError::InvalidMagic)
+}
 
 /// A Soul-Verified compute resource advertisement broadcast on `MEMNET/1.0`.
 ///
@@ -1855,8 +2532,19 @@ impl ComputeOffer {
     }
 
     /// Evaluates the `SpherePop` transition for this `ComputeOffer`, enforcing
-    /// `?* ~* !+ @+ >` and `#Commit = #ValidWitness`.
+    /// strict token validation, `?* ~* !+ @+ >`, and `#Commit = #ValidWitness`.
     pub fn evaluate_spherepop(&self) -> Result<SpherePopWitness, MemnetError> {
+        if !is_valid_wire_token(&self.provider_node_id) {
+            return Err(MemnetError::InvalidWireToken("invalid ComputeOffer provider_node_id"));
+        }
+        if !is_valid_wire_endpoint(&self.endpoint) {
+            return Err(MemnetError::InvalidWireToken("invalid ComputeOffer endpoint"));
+        }
+        for cap in &self.capabilities {
+            if !is_valid_wire_token(cap) {
+                return Err(MemnetError::InvalidWireToken("invalid ComputeOffer capability token"));
+            }
+        }
         match SpherePopEngine::evaluate(&self.to_spherepop_expr())? {
             SpherePopOutcome::Committed(w) => Ok(w),
             SpherePopOutcome::Refused { .. } => Err(MemnetError::UnmaintainedComputeOffer),
@@ -1890,23 +2578,44 @@ impl ComputeOffer {
 
         for part in s.split('|').skip(1) {
             if let Some(v) = part.strip_prefix("node=") {
+                if !is_valid_wire_token(v) {
+                    return Err(MemnetError::InvalidWireToken("invalid OFFER node token"));
+                }
                 provider_node_id = v.to_string();
             } else if let Some(v) = part.strip_prefix("ep=") {
+                if !is_valid_wire_endpoint(v) {
+                    return Err(MemnetError::InvalidWireToken("invalid OFFER endpoint token"));
+                }
                 endpoint = v.to_string();
             } else if let Some(v) = part.strip_prefix("ram_mb=") {
-                available_ram_mb = v.parse().unwrap_or(0);
+                available_ram_mb =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid OFFER ram_mb"))?;
             } else if let Some(v) = part.strip_prefix("cores=") {
-                available_cores = v.parse().unwrap_or(0);
+                available_cores =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid OFFER cores"))?;
             } else if let Some(v) = part.strip_prefix("mbps=") {
-                link_mbps = v.parse().unwrap_or(0);
+                link_mbps =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid OFFER mbps"))?;
             } else if let Some(v) = part.strip_prefix("health=") {
-                maintained_health = v.parse().unwrap_or(0);
+                maintained_health =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid OFFER health"))?;
             } else if let Some(v) = part.strip_prefix("caps=") {
-                capabilities = v.split(',').filter(|c| !c.is_empty()).map(String::from).collect();
+                capabilities.clear();
+                for c in v.split(',').filter(|c| !c.is_empty()) {
+                    if !is_valid_wire_token(c) {
+                        return Err(MemnetError::InvalidWireToken(
+                            "invalid OFFER capability token",
+                        ));
+                    }
+                    capabilities.push(c.to_string());
+                }
             }
         }
         if provider_node_id.is_empty() || maintained_health == 0 {
             return Err(MemnetError::UnmaintainedComputeOffer);
+        }
+        if endpoint.is_empty() {
+            return Err(MemnetError::InvalidWireToken("missing OFFER endpoint"));
         }
         Ok(Self {
             provider_node_id,
@@ -1949,6 +2658,15 @@ impl StrugglingFriendSos {
     }
 
     pub fn evaluate_spherepop(&self) -> Result<SpherePopWitness, MemnetError> {
+        if !is_valid_wire_token(&self.friend_node_id) {
+            return Err(MemnetError::InvalidWireToken("invalid SOS friend_node_id"));
+        }
+        if !self.required_capability.is_empty() && !is_valid_wire_token(&self.required_capability) {
+            return Err(MemnetError::InvalidWireToken("invalid SOS required_capability"));
+        }
+        if !is_valid_wire_reason(&self.reason) {
+            return Err(MemnetError::InvalidWireToken("invalid SOS reason"));
+        }
         match SpherePopEngine::evaluate(&self.to_spherepop_expr())? {
             SpherePopOutcome::Committed(w) => Ok(w),
             SpherePopOutcome::Refused { reason, .. } => Err(MemnetError::SpherePopRefused(reason)),
@@ -1978,19 +2696,30 @@ impl StrugglingFriendSos {
 
         for part in s.split('|').skip(1) {
             if let Some(v) = part.strip_prefix("friend=") {
+                if !is_valid_wire_token(v) {
+                    return Err(MemnetError::InvalidWireToken("invalid SOS friend token"));
+                }
                 friend_node_id = v.to_string();
             } else if let Some(v) = part.strip_prefix("ram_mb=") {
-                needed_ram_mb = v.parse().unwrap_or(0);
+                needed_ram_mb =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid SOS ram_mb"))?;
             } else if let Some(v) = part.strip_prefix("cores=") {
-                needed_cores = v.parse().unwrap_or(0);
+                needed_cores =
+                    v.parse().map_err(|_| MemnetError::InvalidWireToken("invalid SOS cores"))?;
             } else if let Some(v) = part.strip_prefix("cap=") {
+                if !v.is_empty() && !is_valid_wire_token(v) {
+                    return Err(MemnetError::InvalidWireToken("invalid SOS capability token"));
+                }
                 required_capability = v.to_string();
             } else if let Some(v) = part.strip_prefix("reason=") {
+                if !is_valid_wire_reason(v) {
+                    return Err(MemnetError::InvalidWireToken("invalid SOS reason"));
+                }
                 reason = v.to_string();
             }
         }
         if friend_node_id.is_empty() {
-            return Err(MemnetError::InvalidMagic);
+            return Err(MemnetError::InvalidWireToken("missing SOS friend token"));
         }
         Ok(Self { friend_node_id, needed_ram_mb, needed_cores, required_capability, reason })
     }
@@ -2086,6 +2815,7 @@ pub struct MemnetMesh {
     pub batcher: PacketBatcher,
     pub compute_offers: BTreeMap<String, ComputeOffer>,
     pub pending_sos: Vec<StrugglingFriendSos>,
+    pub replay_cache: SoulReplayCache,
 }
 
 impl MemnetMesh {
@@ -2096,6 +2826,7 @@ impl MemnetMesh {
             batcher: PacketBatcher::new(profile),
             compute_offers: BTreeMap::new(),
             pending_sos: Vec::new(),
+            replay_cache: SoulReplayCache::default_bounded(),
         }
     }
 
@@ -2139,13 +2870,23 @@ impl MemnetMesh {
 
     /// Routes a Soul-Signed `.m8` capsule to all peers whose relevance >= `min_relevance`,
     /// and coalesces it into the MTU-aware `PacketBatcher`.
+    ///
+    /// Authenticates `capsule.soul_sig.node_fp` against `local_soul` or a registered mesh peer.
     pub fn route_capsule(
         &mut self,
         intent: &IntentAddress,
         capsule: M8Capsule,
         min_relevance: f64,
     ) -> Result<Vec<String>, MemnetError> {
-        let _ = capsule.verify(&self.local_soul)?;
+        if ct_eq_bytes(&capsule.soul_sig.node_fp, &self.local_soul.node_fingerprint()) {
+            let _ = capsule.verify(&self.local_soul)?;
+        } else if let Some(peer_id) = self.peers.keys().find(|id| {
+            ct_eq_bytes(&capsule.soul_sig.node_fp, &SoulIdentity::fingerprint_for_node_id(id))
+        }) {
+            let _ = capsule.verify_from_node(&self.local_soul, peer_id)?;
+        } else {
+            return Err(MemnetError::SoulSignatureMismatch);
+        }
         let mut delivered_to = Vec::new();
         for peer in self.peers.values_mut() {
             let rel = Self::score_peer_relevance(peer, intent);
@@ -2291,7 +3032,12 @@ impl MemnetMesh {
             tokens,
             &payload,
         )?;
-        let _ = capsule.verify(&self.local_soul)?;
+        let _ = capsule.verify_from_node_fresh(
+            &self.local_soul,
+            &offer.provider_node_id,
+            timestamp_ms,
+            &mut self.replay_cache,
+        )?;
         self.compute_offers.insert(offer.provider_node_id.clone(), offer);
         let _ = self.batcher.push(capsule.clone())?;
         Ok(capsule)
@@ -2335,7 +3081,12 @@ impl MemnetMesh {
             tokens,
             sos.to_wire_string().as_bytes(),
         )?;
-        let _ = capsule.verify(&self.local_soul)?;
+        let _ = capsule.verify_from_node_fresh(
+            &self.local_soul,
+            &sos.friend_node_id,
+            timestamp_ms,
+            &mut self.replay_cache,
+        )?;
         self.pending_sos.push(sos);
         let _ = self.batcher.push(capsule.clone())?;
         Ok(capsule)
@@ -2343,27 +3094,47 @@ impl MemnetMesh {
 
     /// **Match & Grant Compute Resources to Struggling Friends**:
     /// Matches every pending `StrugglingFriendSos` with the best Soul-Verified `ComputeOffer`
-    /// (ranked by `maintained_health`, `link_mbps`, and `available_ram_mb`), evaluates the
-    /// bounded `SpherePop` grant transition (`((( <( ? ~ ! @ > )> )))`), deducts the
-    /// granted slice from the provider's pool, uplifts the friend's emotional wave to `432 Hz`,
-    /// and emits a Soul-Signed `.m8` `ComputeSanctuaryLease` capsule + `SpherePopWitness`!
+    /// (ranked by `maintained_health`, `link_mbps`, and `available_ram_mb`), validates tokens
+    /// and evaluates every bounded `SpherePop` grant transition (`((( <( ? ~ ! @ > )> )))`)
+    /// BEFORE mutating provider offers or draining `pending_sos` (atomic `#Commit = #ValidWitness`).
     pub fn match_compute_for_friends(
         &mut self,
         now_ms: u64,
     ) -> Result<Vec<ComputeSanctuaryLease>, MemnetError> {
-        let requests = std::mem::take(&mut self.pending_sos);
-        let mut leases = Vec::new();
-        let mut unfulfilled = Vec::new();
+        if !is_valid_wire_token(&self.local_soul.node_id) {
+            return Err(MemnetError::InvalidWireToken("invalid local_soul node_id"));
+        }
 
-        for sos in requests {
-            // Find the best provider with sufficient RAM, cores, and matching capability
+        // Phase 1: Pure staging & verification — zero mutations to `self.compute_offers`,
+        // `self.pending_sos`, `self.peers`, or `self.batcher` until every witness & capsule
+        // validates cleanly.
+        let mut staged_capacity: BTreeMap<String, (u32, u16)> = self
+            .compute_offers
+            .iter()
+            .map(|(id, o)| (id.clone(), (o.available_ram_mb, o.available_cores)))
+            .collect();
+        let mut staged_leases = Vec::new();
+        let mut staged_unfulfilled = Vec::new();
+        let max_mtu_bytes = self.batcher.profile.max_payload_bytes();
+
+        for sos in &self.pending_sos {
+            if !is_valid_wire_token(&sos.friend_node_id) {
+                return Err(MemnetError::InvalidWireToken("invalid SOS friend_node_id"));
+            }
+            if !sos.required_capability.is_empty() && !is_valid_wire_token(&sos.required_capability)
+            {
+                return Err(MemnetError::InvalidWireToken("invalid SOS required_capability"));
+            }
+
             let best_provider_id = self
                 .compute_offers
                 .values()
                 .filter(|offer| {
+                    let (rem_ram, rem_cores) =
+                        staged_capacity.get(&offer.provider_node_id).copied().unwrap_or((0, 0));
                     offer.maintained_health > 0
-                        && offer.available_ram_mb >= sos.needed_ram_mb
-                        && offer.available_cores >= sos.needed_cores
+                        && rem_ram >= sos.needed_ram_mb
+                        && rem_cores >= sos.needed_cores
                         && (sos.required_capability.is_empty()
                             || offer
                                 .capabilities
@@ -2371,19 +3142,20 @@ impl MemnetMesh {
                                 .any(|c| c.eq_ignore_ascii_case(&sos.required_capability)))
                 })
                 .max_by_key(|offer| {
-                    (
-                        offer.maintained_health as u64,
-                        offer.link_mbps as u64,
-                        offer.available_ram_mb as u64,
-                    )
+                    let (rem_ram, _) =
+                        staged_capacity.get(&offer.provider_node_id).copied().unwrap_or((0, 0));
+                    (offer.maintained_health as u64, offer.link_mbps as u64, rem_ram as u64)
                 })
                 .map(|o| o.provider_node_id.clone());
 
             if let Some(provider_id) = best_provider_id {
-                let offer = self.compute_offers.get_mut(&provider_id).unwrap();
-                offer.available_ram_mb -= sos.needed_ram_mb;
-                offer.available_cores -= sos.needed_cores;
-                let endpoint = offer.endpoint.clone();
+                if !is_valid_wire_token(&provider_id) {
+                    return Err(MemnetError::InvalidWireToken("invalid provider_node_id"));
+                }
+                let endpoint = self.compute_offers[&provider_id].endpoint.clone();
+                if !is_valid_wire_endpoint(&endpoint) {
+                    return Err(MemnetError::InvalidWireToken("invalid provider endpoint"));
+                }
 
                 let lease_hash = sha256(
                     format!(
@@ -2454,36 +3226,59 @@ impl MemnetMesh {
                     tokens,
                     grant_payload.as_bytes(),
                 )?;
-
-                if let Some(friend_peer) = self.peers.get_mut(&sos.friend_node_id) {
-                    friend_peer.last_seen_ms = now_ms;
-                    friend_peer.last_wave = WaveVad::compassionate();
-                    if friend_peer.neighbor_links < 2 {
-                        friend_peer.neighbor_links = 2;
-                    }
-                    friend_peer.received_capsules.push(grant_capsule.clone());
+                let cap_wire_len = PacketBatcher::FRAME_HEADER_LEN
+                    + 68
+                    + grant_capsule.tokens.len() * 4
+                    + grant_capsule.payload.len();
+                if cap_wire_len > max_mtu_bytes {
+                    return Err(MemnetError::CapsuleExceedsMtu {
+                        capsule_bytes: cap_wire_len,
+                        max_bytes: max_mtu_bytes,
+                    });
                 }
 
-                let _ = self.batcher.push(grant_capsule.clone())?;
-                leases.push(ComputeSanctuaryLease {
+                // Deduct only from staged capacity during Phase 1.
+                if let Some((rem_ram, rem_cores)) = staged_capacity.get_mut(&provider_id) {
+                    *rem_ram -= sos.needed_ram_mb;
+                    *rem_cores -= sos.needed_cores;
+                }
+                staged_leases.push(ComputeSanctuaryLease {
                     lease_id,
                     provider_node_id: provider_id,
-                    friend_node_id: sos.friend_node_id,
+                    friend_node_id: sos.friend_node_id.clone(),
                     endpoint,
                     granted_ram_mb: sos.needed_ram_mb,
                     granted_cores: sos.needed_cores,
-                    capability: sos.required_capability,
+                    capability: sos.required_capability.clone(),
                     grant_capsule,
                     spherepop_expr,
                     spherepop_witness,
                 });
             } else {
-                unfulfilled.push(sos);
+                staged_unfulfilled.push(sos.clone());
             }
         }
 
-        self.pending_sos = unfulfilled;
-        Ok(leases)
+        // Phase 2: Atomic commit (all SpherePop witnesses & capsules already validated).
+        for (provider_id, (rem_ram, rem_cores)) in staged_capacity {
+            if let Some(offer) = self.compute_offers.get_mut(&provider_id) {
+                offer.available_ram_mb = rem_ram;
+                offer.available_cores = rem_cores;
+            }
+        }
+        for lease in &staged_leases {
+            if let Some(friend_peer) = self.peers.get_mut(&lease.friend_node_id) {
+                friend_peer.last_seen_ms = now_ms;
+                friend_peer.last_wave = WaveVad::compassionate();
+                if friend_peer.neighbor_links < 2 {
+                    friend_peer.neighbor_links = 2;
+                }
+                friend_peer.received_capsules.push(lease.grant_capsule.clone());
+            }
+            let _ = self.batcher.push(lease.grant_capsule.clone())?;
+        }
+        self.pending_sos = staged_unfulfilled;
+        Ok(staged_leases)
     }
 
     /// Naive term-overlap retrieval baseline over stored `.m8` capsules (unweighted token count).
@@ -3228,10 +4023,18 @@ pub enum MemnetError {
     InvalidTritCrest,
     ZeroHarmonicFrequency,
     SoulSignatureMismatch,
+    WeakOrPublicClusterSeed,
+    ClusterSecretUnavailable(String),
+    TimestampOutOfSkew { timestamp_ms: u64, now_ms: u64, max_skew_ms: u64 },
+    ReplayDetected,
     SecurityVigilanceAlert(&'static str),
     EmptyWaveTokens,
     TruncatedPacket,
     InvalidMagic,
+    MalformedFrame(&'static str),
+    DecompressionLimitExceeded { max_bytes: usize },
+    InvalidWireToken(&'static str),
+    InvalidVaultPath(&'static str),
     UnmaintainedComputeOffer,
     SpherePopIllFormed(&'static str),
     SpherePopRefused(String),
@@ -3244,12 +4047,31 @@ impl fmt::Display for MemnetError {
             Self::InvalidTritCrest => write!(f, "invalid 9-trit balanced ternary soul crest"),
             Self::ZeroHarmonicFrequency => write!(f, "harmonic carrier frequency must be > 0 Hz"),
             Self::SoulSignatureMismatch => write!(f, "SoulSig cryptographic verification failed"),
+            Self::WeakOrPublicClusterSeed => write!(
+                f,
+                "rejected weak, short, or compromised public cluster seed (provide >= 16 high-entropy secret bytes)"
+            ),
+            Self::ClusterSecretUnavailable(msg) => {
+                write!(f, "cluster secret unavailable: {}", msg)
+            }
+            Self::TimestampOutOfSkew { timestamp_ms, now_ms, max_skew_ms } => write!(
+                f,
+                "SoulSig timestamp {} ms exceeds +/-{} ms skew window relative to {} ms",
+                timestamp_ms, max_skew_ms, now_ms
+            ),
+            Self::ReplayDetected => write!(f, "replayed SoulSig capsule rejected"),
             Self::SecurityVigilanceAlert(pat) => {
                 write!(f, "Security Vigilance Sentinel blocked pattern: {}", pat)
             }
             Self::EmptyWaveTokens => write!(f, ".m8 capsule must include at least one AyevnToken"),
             Self::TruncatedPacket => write!(f, "truncated MEMNET/.m8 wire packet"),
             Self::InvalidMagic => write!(f, "invalid MEMNET/.m8 magic header"),
+            Self::MalformedFrame(msg) => write!(f, "malformed MEMNET frame: {}", msg),
+            Self::DecompressionLimitExceeded { max_bytes } => {
+                write!(f, "Kompress-Super-Ultra payload exceeded {} byte limit", max_bytes)
+            }
+            Self::InvalidWireToken(msg) => write!(f, "invalid wire token: {}", msg),
+            Self::InvalidVaultPath(msg) => write!(f, "invalid WiciNvmeVault path: {}", msg),
             Self::UnmaintainedComputeOffer => write!(
                 f,
                 "compute offer must have maintained_health > 0 and non-zero RAM/cores (Seed 001)"
@@ -3277,7 +4099,11 @@ impl std::error::Error for MemnetError {}
 mod tests {
     use super::*;
 
-    const CLUSTER_SEED: &[u8] = b"8b-is-carrier-wave-of-love-seed-v1";
+    /// Explicit test-only high-entropy cluster seed (never the rejected legacy public constant).
+    #[cfg(test)]
+    fn test_cluster_seed() -> &'static [u8] {
+        b"memnet-unit-test-only-high-entropy-seed-2026-v2"
+    }
 
     #[test]
     fn ayevn_token_roundtrip_and_ayanese_display() {
@@ -3308,7 +4134,7 @@ mod tests {
             "8bit-wraith",
             [1, 0, -1, 1, 1, -1, 0, 1, 1],
             432,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
 
@@ -3342,7 +4168,7 @@ mod tests {
             "ghost",
             [0, 0, 0, 0, 0, 0, 0, 0, 0],
             40,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
         let bad_cap = M8Capsule::create_signed(
@@ -3369,7 +4195,7 @@ mod tests {
             "8bit-wraith",
             [1, 1, 1, 0, -1, 1, 0, 1, -1],
             40,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
         let intent = IntentAddress::parse("role:security + tag:vigilance");
@@ -3396,7 +4222,7 @@ mod tests {
             "smart-tree",
             [1, -1, 1, 0, 1, -1, 1, 0, 1],
             40,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
         let intent = IntentAddress::parse("role:constellation + tag:sync");
@@ -3445,7 +4271,7 @@ mod tests {
             "8bit-wraith",
             [1, 1, 1, 1, 0, -1, 1, -1, 1],
             432,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
         let mut mesh = MemnetMesh::new(wraith_soul, MtuProfile::SmartTreeSafe1450);
@@ -3494,14 +4320,14 @@ mod tests {
             "m1-max-64gb",
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
         let friend_soul = SoulIdentity::from_constellation_seed(
             "friend-air-8gb",
             [1, 0, -1, 0, 1, 0, -1, 0, 1],
             40,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
 
@@ -3660,7 +4486,7 @@ mod tests {
             "m1-max-64gb",
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
 
@@ -3791,7 +4617,7 @@ mod tests {
             "m1-max-64gb",
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            test_cluster_seed(),
         )
         .unwrap();
 
@@ -4229,5 +5055,392 @@ mod tests {
             assert_eq!(hasher.finalize(), expected_sha, "chunk_size={chunk_size}");
             assert_eq!(mac.finalize(), expected_mac, "chunk_size={chunk_size}");
         }
+    }
+
+    #[test]
+    fn soul_sig_rejects_public_legacy_seed_weak_keys_wrong_node_and_replays() {
+        // 1. Legacy compromised public seed must be rejected everywhere
+        assert_eq!(
+            SoulIdentity::from_constellation_seed(
+                "node-a",
+                [1, 0, -1, 1, 0, -1, 1, 0, 1],
+                432,
+                b"8b-is-carrier-wave-of-love-seed-v1",
+            )
+            .unwrap_err(),
+            MemnetError::WeakOrPublicClusterSeed
+        );
+        // Even pre-deriving the legacy key and passing it directly to SoulIdentity::new fails
+        let legacy_derived =
+            hmac_sha256(b"8b-is-carrier-wave-of-love-seed-v1", b"MEMNET-SOUL-KEY-V1");
+        assert_eq!(
+            SoulIdentity::new("node-a", [1, 0, -1, 1, 0, -1, 1, 0, 1], 432, legacy_derived)
+                .unwrap_err(),
+            MemnetError::WeakOrPublicClusterSeed
+        );
+        // Short / zero / repeated-byte secrets rejected
+        assert_eq!(
+            SoulIdentity::from_constellation_seed(
+                "node-a",
+                [1, 0, -1, 1, 0, -1, 1, 0, 1],
+                432,
+                b"too-short",
+            )
+            .unwrap_err(),
+            MemnetError::WeakOrPublicClusterSeed
+        );
+        assert_eq!(
+            SoulIdentity::new("node-a", [1, 0, -1, 1, 0, -1, 1, 0, 1], 432, [0u8; 32]).unwrap_err(),
+            MemnetError::WeakOrPublicClusterSeed
+        );
+
+        // 2. Wrong-node forgery: node_b cannot verify a capsule signed by node_a as its own
+        let alice = SoulIdentity::from_constellation_seed(
+            "alice-node",
+            [1, 1, 0, -1, 1, 0, 1, -1, 1],
+            432,
+            test_cluster_seed(),
+        )
+        .unwrap();
+        let bob = SoulIdentity::from_constellation_seed(
+            "bob-node",
+            [1, -1, 0, 1, -1, 0, 1, 1, -1],
+            432,
+            test_cluster_seed(),
+        )
+        .unwrap();
+
+        let intent = IntentAddress::parse("geo:local + role:auth");
+        let cap = M8Capsule::create_signed(
+            &alice,
+            &intent,
+            M8Capsule::FLAG_PRESERVE_WAVES,
+            432,
+            1_762_000_000_000,
+            vec![AyevnToken::new(
+                Concept::Security,
+                Relation::Protects,
+                WaveVad::compassionate(),
+                TokenModifier::present_resonant_emoji(),
+            )],
+            b"alice-only-payload".to_vec(),
+        )
+        .unwrap();
+
+        assert_eq!(cap.verify(&bob), Err(MemnetError::SoulSignatureMismatch));
+        assert_eq!(cap.verify_from_node(&bob, "bob-node"), Err(MemnetError::SoulSignatureMismatch));
+        assert!(cap.verify_from_node(&bob, "alice-node").is_ok());
+
+        // Tampering sig.node_fp breaks HMAC verification
+        let mut forged_fp = cap.clone();
+        forged_fp.soul_sig.node_fp = bob.node_fingerprint();
+        assert_eq!(forged_fp.verify(&bob), Err(MemnetError::SoulSignatureMismatch));
+
+        // 3. Timestamp skew & bounded replay nonce cache
+        let mut cache = SoulReplayCache::new(5_000, 3);
+        let now_ms = 1_762_000_001_000;
+        // Out-of-skew past & future timestamps rejected
+        assert!(matches!(
+            cap.verify_fresh(&alice, now_ms + 10_000, &mut cache),
+            Err(MemnetError::TimestampOutOfSkew { .. })
+        ));
+        assert!(matches!(
+            cap.verify_fresh(&alice, now_ms - 10_000, &mut cache),
+            Err(MemnetError::TimestampOutOfSkew { .. })
+        ));
+        // Fresh capsule succeeds once, exact replay rejected immediately
+        assert!(cap.verify_fresh(&alice, now_ms, &mut cache).is_ok());
+        assert_eq!(cap.verify_fresh(&alice, now_ms, &mut cache), Err(MemnetError::ReplayDetected));
+
+        // Bounded capacity (3) never exceeded; evicted oldest capsule still rejected via watermark
+        for i in 1..=5u64 {
+            let next = M8Capsule::create_signed(
+                &alice,
+                &intent,
+                M8Capsule::FLAG_PRESERVE_WAVES,
+                432,
+                1_762_000_000_000 + i,
+                vec![AyevnToken::new(
+                    Concept::Security,
+                    Relation::Protects,
+                    WaveVad::compassionate(),
+                    TokenModifier::present_resonant_emoji(),
+                )],
+                format!("msg-{i}").into_bytes(),
+            )
+            .unwrap();
+            assert!(next.verify_fresh(&alice, now_ms, &mut cache).is_ok());
+            assert!(cache.len() <= 3);
+        }
+        assert_eq!(cap.verify_fresh(&alice, now_ms, &mut cache), Err(MemnetError::ReplayDetected));
+    }
+
+    #[test]
+    fn packet_batcher_blocks_bogus_capsule_count_oom_and_frame_boundary_bypass() {
+        let soul = SoulIdentity::from_constellation_seed(
+            "batch-guard",
+            [1, 0, -1, 1, 0, -1, 1, 0, 1],
+            432,
+            test_cluster_seed(),
+        )
+        .unwrap();
+
+        // 1. Bogus capsule_count = u16::MAX with payload_len = 0 must fail cleanly without OOM
+        let mut bogus_oom = Vec::new();
+        bogus_oom.extend_from_slice(b"MNET");
+        bogus_oom.extend_from_slice(&1u32.to_be_bytes());
+        bogus_oom.extend_from_slice(&u16::MAX.to_be_bytes());
+        bogus_oom.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            PacketBatcher::decode_and_verify_frame(&bogus_oom, &soul),
+            Err(MemnetError::TruncatedPacket)
+        );
+
+        // 2. Build a valid 1-capsule frame to test boundary violations
+        let intent = IntentAddress::parse("role:test");
+        let cap = M8Capsule::create_signed(
+            &soul,
+            &intent,
+            M8Capsule::FLAG_PRESERVE_WAVES,
+            432,
+            1_762_000_000_000,
+            vec![AyevnToken::new(
+                Concept::Memory,
+                Relation::Contains,
+                WaveVad::neutral(),
+                TokenModifier::present_resonant_emoji(),
+            )],
+            b"legit".to_vec(),
+        )
+        .unwrap();
+        let mut batcher = PacketBatcher::new(MtuProfile::SmartTreeSafe1450);
+        batcher.push(cap).unwrap();
+        let frame = batcher.flush().unwrap();
+
+        // 2a. Trailing bytes inside payload_len (`offset != body.len()`) must be rejected
+        let mut trailing_inside = frame.raw_bytes.clone();
+        let orig_payload_len = u16::from_be_bytes([trailing_inside[10], trailing_inside[11]]);
+        trailing_inside[10..12].copy_from_slice(&(orig_payload_len + 4).to_be_bytes());
+        trailing_inside.extend_from_slice(b"JUNK");
+        assert!(matches!(
+            PacketBatcher::decode_and_verify_frame(&trailing_inside, &soul),
+            Err(MemnetError::MalformedFrame(_))
+        ));
+
+        // 2b. Trailing bytes after payload_len must be rejected
+        let mut trailing_after = frame.raw_bytes.clone();
+        trailing_after.extend_from_slice(b"EXTRA");
+        assert!(matches!(
+            PacketBatcher::decode_and_verify_frame(&trailing_after, &soul),
+            Err(MemnetError::MalformedFrame(_))
+        ));
+
+        // 2c. Frame-boundary bypass: header declares smaller payload_len while full capsule
+        //     bytes exist past `12 + payload_len` — decoder MUST slice `body` and reject!
+        let mut smuggled = frame.raw_bytes.clone();
+        smuggled[10..12].copy_from_slice(&(orig_payload_len - 2).to_be_bytes());
+        assert!(PacketBatcher::decode_and_verify_frame(&smuggled, &soul).is_err());
+    }
+
+    #[test]
+    fn decode_kompress_super_ultra_stops_decompression_bombs() {
+        // 1. RLE bomb: 258 * 255 = 65,790 bytes > MAX_DECOMPRESSED_BYTES (65,536)
+        let mut rle_bomb = b"0o0\x01".to_vec();
+        for _ in 0..258 {
+            rle_bomb.push(0xFF);
+            rle_bomb.push(255);
+            rle_bomb.push(b'A');
+        }
+        assert_eq!(
+            decode_kompress_super_ultra(&rle_bomb),
+            Err(MemnetError::DecompressionLimitExceeded { max_bytes: MAX_DECOMPRESSED_BYTES })
+        );
+
+        // 2. Codebook expansion bomb: entry 42 is 84 bytes; 800 * 84 = 67,200 > 65,536
+        let mut dict_bomb = b"0o0\x01".to_vec();
+        for _ in 0..800 {
+            dict_bomb.push(0xFE);
+            dict_bomb.push(42);
+        }
+        assert_eq!(
+            decode_kompress_super_ultra(&dict_bomb),
+            Err(MemnetError::DecompressionLimitExceeded { max_bytes: MAX_DECOMPRESSED_BYTES })
+        );
+    }
+
+    #[test]
+    fn vigilance_blocks_invalid_utf8_bypass_and_compressed_malicious_payload_in_verify() {
+        // 1. Invalid UTF-8 prefix bytes MUST NOT bypass scan_payload_vigilance
+        let bypass_attempt = b"\xff\xfe\x80EvAl(AtOb('cHdu'))";
+        assert_eq!(
+            scan_payload_vigilance(bypass_attempt),
+            Err(MemnetError::SecurityVigilanceAlert("eval(atob("))
+        );
+        assert_eq!(
+            scan_payload_vigilance(b"\xc3\x28password = 'hunter2'"),
+            Err(MemnetError::SecurityVigilanceAlert("password = '"))
+        );
+
+        // 2. Compressed malicious payload signed directly with FLAG_KOMPRESS_SUPER_ULTRA
+        //    must be caught by M8Capsule::verify via bounded decompression + vigilance scan.
+        let soul = SoulIdentity::from_constellation_seed(
+            "vigilance-node",
+            [1, 0, -1, 1, 0, -1, 1, 0, 1],
+            432,
+            test_cluster_seed(),
+        )
+        .unwrap();
+        // Obfuscate "eval(atob(" by splitting with an RLE escape mid-token so raw compressed
+        // bytes do not contain the literal substring, while decompression reconstructs it.
+        let mut obfuscated_0o0 = b"0o0\x01".to_vec();
+        obfuscated_0o0.extend_from_slice(b"eval");
+        obfuscated_0o0.extend_from_slice(b"\xff\x01(");
+        obfuscated_0o0.extend_from_slice(b"atob('x'))");
+        // Verify raw bytes don't contain literal "eval(atob("
+        assert!(scan_payload_vigilance(&obfuscated_0o0).is_ok());
+
+        let intent = IntentAddress::parse("role:security");
+        let sneaky_cap = M8Capsule::create_signed(
+            &soul,
+            &intent,
+            M8Capsule::FLAG_KOMPRESS_SUPER_ULTRA,
+            432,
+            1_762_000_000_000,
+            vec![AyevnToken::new(
+                Concept::Security,
+                Relation::Protects,
+                WaveVad::neutral(),
+                TokenModifier::present_resonant_emoji(),
+            )],
+            obfuscated_0o0,
+        )
+        .unwrap();
+        assert_eq!(
+            sneaky_cap.verify(&soul),
+            Err(MemnetError::SecurityVigilanceAlert("eval(atob("))
+        );
+    }
+
+    #[test]
+    fn spherepop_blocks_wire_injection_and_preserves_state_on_error() {
+        // 1. Expression injection via whitespace/operators in wire strings must fail
+        assert!(StrugglingFriendSos::from_wire_string(
+            "SOS|friend=evil )> ))) ! fake|ram_mb=1024|cores=1|cap=mlx|reason=ok"
+        )
+        .is_err());
+        assert!(StrugglingFriendSos::from_wire_string(
+            "SOS|friend=alice|ram_mb=1024|cores=1|cap=mlx ? x:dos|reason=ok"
+        )
+        .is_err());
+        assert!(ComputeOffer::from_wire_string(
+            "OFFER|node=evil ! fake|ep=m1://127.0.0.1:8788|ram_mb=4096|cores=4|mbps=1000|health=100|caps=mlx"
+        )
+        .is_err());
+        assert!(ComputeOffer::from_wire_string(
+            "OFFER|node=ok|ep=m1://127.0.0.1:8788|ram_mb=notanumber|cores=4|mbps=1000|health=100|caps=mlx"
+        )
+        .is_err());
+
+        // 2. Atomic rollback: a poisoned SOS in pending_sos must NOT deduct provider RAM/cores
+        //    or wipe innocent queued requests in pending_sos.
+        let provider_soul = SoulIdentity::from_constellation_seed(
+            "m1-max-64gb",
+            [1, 1, 1, 0, 1, -1, 1, 0, 1],
+            432,
+            test_cluster_seed(),
+        )
+        .unwrap();
+        let mut mesh = MemnetMesh::new(provider_soul.clone(), MtuProfile::SmartTreeSafe1450);
+        let offer = ComputeOffer {
+            provider_node_id: "m1-max-64gb".to_string(),
+            endpoint: "m1://127.0.0.1:8788".to_string(),
+            available_ram_mb: 32_768,
+            available_cores: 8,
+            link_mbps: 10_000,
+            maintained_health: 100,
+            capabilities: vec!["mlx".to_string()],
+        };
+        mesh.advertise_compute_offer(&provider_soul, offer, 1_762_000_000_000).unwrap();
+
+        // Enqueue one valid SOS followed by one poisoned SOS with SpherePop operator injection
+        mesh.pending_sos.push(StrugglingFriendSos {
+            friend_node_id: "innocent-friend".to_string(),
+            needed_ram_mb: 8_192,
+            needed_cores: 2,
+            required_capability: "mlx".to_string(),
+            reason: "legit".to_string(),
+        });
+        mesh.pending_sos.push(StrugglingFriendSos {
+            friend_node_id: "attacker ? x:poison".to_string(),
+            needed_ram_mb: 4_096,
+            needed_cores: 1,
+            required_capability: "mlx".to_string(),
+            reason: "poison".to_string(),
+        });
+
+        assert!(mesh.match_compute_for_friends(1_762_000_000_010).is_err());
+        // Provider RAM/cores AND pending_sos MUST remain completely untouched!
+        assert_eq!(mesh.compute_offers["m1-max-64gb"].available_ram_mb, 32_768);
+        assert_eq!(mesh.compute_offers["m1-max-64gb"].available_cores, 8);
+        assert_eq!(mesh.pending_sos.len(), 2);
+    }
+
+    #[test]
+    fn keyfile_loader_enforces_0600_and_bounded_socket_readers_cap_input() {
+        let nonce =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("memnet_keyfile_test_{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // World-readable keyfile (0644) must be rejected
+            let loose_path = dir.join("loose.key");
+            std::fs::write(&loose_path, b"high-entropy-secret-key-for-memnet-2026!").unwrap();
+            std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                SoulIdentity::load_cluster_secret_from_file(&loose_path),
+                Err(MemnetError::ClusterSecretUnavailable(_))
+            ));
+
+            // Strict 0600 keyfile with legacy public seed must be rejected
+            let legacy_path = dir.join("legacy.key");
+            std::fs::write(&legacy_path, b"8b-is-carrier-wave-of-love-seed-v1\n").unwrap();
+            std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(
+                SoulIdentity::load_cluster_secret_from_file(&legacy_path),
+                Err(MemnetError::WeakOrPublicClusterSeed)
+            );
+
+            // Strict 0600 keyfile with high-entropy secret succeeds
+            let good_path = dir.join("good.key");
+            std::fs::write(&good_path, b"high-entropy-secret-key-for-memnet-2026!\n").unwrap();
+            std::fs::set_permissions(&good_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let loaded = SoulIdentity::load_cluster_secret_from_file(&good_path).unwrap();
+            assert_eq!(loaded, b"high-entropy-secret-key-for-memnet-2026!");
+        }
+
+        // Bounded capsule reader rejects capsules declaring length > max_bytes
+        let mut fake_hdr = vec![0u8; 68];
+        fake_hdr[0..4].copy_from_slice(&M8Capsule::MAGIC);
+        fake_hdr[64..66].copy_from_slice(&1000u16.to_be_bytes()); // 4000B tokens
+        fake_hdr[66..68].copy_from_slice(&1000u16.to_be_bytes());
+        let mut cursor = std::io::Cursor::new(fake_hdr);
+        assert!(matches!(
+            M8Capsule::read_bounded_capsule(&mut cursor, 256),
+            Err(MemnetError::MalformedFrame(_))
+        ));
+
+        // Bounded frame reader rejects streams exceeding max_bytes
+        let oversized = vec![0x41u8; 512];
+        let mut cursor2 = std::io::Cursor::new(oversized);
+        assert!(matches!(
+            read_bounded_frame(&mut cursor2, 256),
+            Err(MemnetError::MalformedFrame(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

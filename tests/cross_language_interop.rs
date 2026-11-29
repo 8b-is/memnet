@@ -3,7 +3,7 @@ use memnet::{
 };
 use std::process::Command;
 
-const CLUSTER_SEED: &[u8] = b"8b-is-carrier-wave-of-love-seed-v1";
+const INTEROP_TEST_SEED: &str = "memnet-cross-lang-test-only-secret-key-2026-v2";
 
 #[test]
 fn rust_node_python_byte_for_byte_capsule_interop() {
@@ -11,7 +11,7 @@ fn rust_node_python_byte_for_byte_capsule_interop() {
         "8b-is-engine",
         [1, 1, 0, -1, 1, 0, 1, -1, 1],
         432,
-        CLUSTER_SEED,
+        INTEROP_TEST_SEED.as_bytes(),
     )
     .unwrap();
 
@@ -32,11 +32,7 @@ fn rust_node_python_byte_for_byte_capsule_interop() {
     )
     .unwrap();
 
-    let hex_in: String = rust_cap
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect();
+    let hex_in: String = rust_cap.to_bytes().iter().map(|b| format!("{:02x}", b)).collect();
 
     // 1. Node.js verifies Rust's capsule and re-signs as `beehive`
     let node_out = Command::new("node")
@@ -45,7 +41,7 @@ fn rust_node_python_byte_for_byte_capsule_interop() {
             r#"
             import {{ SoulIdentity, decodeAndVerifyCapsule, createSignedCapsule, encodeAyevnToken, Concept, Relation, M8Flags }} from "./sdk/js/memnet.mjs";
             const raw = Buffer.from("{}", "hex");
-            const verifier = new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432);
+            const verifier = new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432, "{}");
             const {{ capsule }} = decodeAndVerifyCapsule(raw, verifier);
             if (capsule.payload.toString("utf8") !== "rust->node->python->rust carrier wave") {{
                 process.exit(1);
@@ -61,7 +57,7 @@ fn rust_node_python_byte_for_byte_capsule_interop() {
             }});
             process.stdout.write(out.toString("hex"));
             "#,
-            hex_in
+            hex_in, INTEROP_TEST_SEED
         ))
         .output()
         .expect("node execution");
@@ -81,7 +77,7 @@ fn rust_node_python_byte_for_byte_capsule_interop() {
 import sys
 from memnet_sdk import SoulIdentity, decode_and_verify_capsule, create_signed_capsule, encode_ayevn_token
 raw = bytes.fromhex("{}")
-soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40)
+soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40, b"{}")
 dec = decode_and_verify_capsule(raw, soul)
 assert dec["payload"] == b"node-verified-and-forwarded"
 out = create_signed_capsule(
@@ -95,25 +91,25 @@ out = create_signed_capsule(
 )
 sys.stdout.write(out.hex())
 "#,
-            node_hex.trim()
+            node_hex.trim(),
+            INTEROP_TEST_SEED
         ))
         .output()
         .expect("python3 execution");
-    assert!(
-        py_out.status.success(),
-        "python stderr: {}",
-        String::from_utf8_lossy(&py_out.stderr)
-    );
+    assert!(py_out.status.success(), "python stderr: {}", String::from_utf8_lossy(&py_out.stderr));
     let py_hex = String::from_utf8(py_out.stdout).unwrap();
     let py_bytes: Vec<u8> = (0..py_hex.trim().len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&py_hex.trim()[i..i + 2], 16).unwrap())
         .collect();
 
-    // 3. Rust decodes and verifies Python's capsule!
+    // 3. Rust decodes and verifies Python's capsule bound strictly to sender `mlx-quant`!
     let (final_cap, consumed) = M8Capsule::from_bytes(&py_bytes).unwrap();
     assert_eq!(consumed, py_bytes.len());
-    let crest = final_cap.verify(&rust_soul).unwrap();
+    // Must reject when verified as if signed by `rust_soul` ("8b-is-engine")!
+    assert!(final_cap.verify(&rust_soul).is_err());
+    // Must succeed when explicitly bound to the true sender `"mlx-quant"`.
+    let crest = final_cap.verify_from_node(&rust_soul, "mlx-quant").unwrap();
     assert_eq!(crest, [1, 0, -1, 1, 0, -1, 1, 0, 1]);
     assert_eq!(final_cap.payload, b"python-verified-and-returned-to-rust");
 }

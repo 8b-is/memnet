@@ -115,9 +115,42 @@ pub const fn utf8_lead_mask_nand64(word: u64) -> u64 {
     and64(nand_lead, MSB_MASK)
 }
 
+/// Pure-Rust portable 8-byte UTF-8 scalar count via 64-bit NAND SWAR.
+///
+/// Always safe on baseline CPUs without BMI1 or hardware `POPCNT`.
+#[inline(always)]
+pub const fn count_utf8_leads_scalar64(word: u64) -> u32 {
+    utf8_lead_mask_nand64(word).count_ones()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi1", enable = "popcnt")]
+unsafe fn count_utf8_leads_x86_bmi1_popcnt(word: u64) -> u32 {
+    let count: u64;
+    let msb_mask: u64 = 0x8080_8080_8080_8080;
+    core::arch::asm!(
+        "mov {tmp}, {w}",
+        "shl {tmp}, 1",
+        "andn {tmp}, {tmp}, {w}",
+        "not {tmp}",
+        "and {tmp}, {mask}",
+        "popcnt {out}, {tmp}",
+        w = in(reg) word,
+        mask = in(reg) msb_mask,
+        tmp = out(reg) _,
+        out = out(reg) count,
+        options(pure, nomem, nostack),
+    );
+    count as u32
+}
+
 /// Hardware-accelerated 8-byte UTF-8 scalar count via NAND bit-plane synthesis:
 /// counts byte lanes where `NAND(b7, NOT(b6)) == 1`.
-#[inline(always)]
+///
+/// On `x86_64`, BMI1 (`andn`) + `popcnt` inline assembly is strictly gated behind runtime
+/// CPUID feature detection with a pure-Rust integer fallback so baseline x86-64 CPUs never
+/// trap with `SIGILL`.
+#[inline]
 pub fn count_utf8_leads_asm64(word: u64) -> u32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -141,28 +174,20 @@ pub fn count_utf8_leads_asm64(word: u64) -> u32 {
     }
 
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let count: u64;
-        let msb_mask: u64 = 0x8080_8080_8080_8080;
-        core::arch::asm!(
-            "mov {tmp}, {w}",
-            "shl {tmp}, 1",
-            "andn {tmp}, {tmp}, {w}",
-            "not {tmp}",
-            "and {tmp}, {mask}",
-            "popcnt {out}, {tmp}",
-            w = in(reg) word,
-            mask = in(reg) msb_mask,
-            tmp = out(reg) _,
-            out = out(reg) count,
-            options(pure, nomem, nostack),
-        );
-        count as u32
+    {
+        if std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("popcnt")
+        {
+            // SAFETY: Runtime CPUID verified both `bmi1` (`andn`) and `popcnt` support.
+            unsafe { count_utf8_leads_x86_bmi1_popcnt(word) }
+        } else {
+            count_utf8_leads_scalar64(word)
+        }
     }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        utf8_lead_mask_nand64(word).count_ones()
+        count_utf8_leads_scalar64(word)
     }
 }
 
@@ -646,5 +671,43 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bmi1_popcnt_and_scalar_fallback_exact_parity() {
+        let edge_words: [u64; 12] = [
+            0x0000_0000_0000_0000,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x8080_8080_8080_8080,     // all UTF-8 continuation bytes (0 leads)
+            0xBFBF_BFBF_BFBF_BFBF,     // all UTF-8 continuation bytes (0 leads)
+            0xC0C0_C0C0_C0C0_C0C0,     // all 2-byte lead bytes (8 leads)
+            0xE0E0_E0E0_E0E0_E0E0,     // all 3-byte lead bytes (8 leads)
+            0xF0F0_F0F0_F0F0_F0F0,     // all 4-byte lead bytes (8 leads)
+            0x7F7F_7F7F_7F7F_7F7F,     // all ASCII bytes (8 leads)
+            0x80_7F_BF_C2_9F_E2_80_F0, // mixed leads and continuations
+            0xF0_9F_A6_80_F0_9F_8C_B3, // "🦀🌳" (2 leads, 6 continuations)
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+        ];
+        for w in edge_words {
+            assert_eq!(
+                count_utf8_leads_asm64(w),
+                count_utf8_leads_scalar64(w),
+                "mismatch on edge word 0x{w:016x}"
+            );
+        }
+
+        // Deterministic xorshift64* sweep across 10,000 arbitrary 64-bit bit patterns
+        let mut state = 0x8B15_2026_CAFE_BABEu64;
+        for _ in 0..10_000 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let word = state.wrapping_mul(0x2545_F491_4F6C_DD1Du64);
+            let expected =
+                word.to_le_bytes().iter().filter(|&&b| (b & 0xC0) != 0x80).count() as u32;
+            assert_eq!(count_utf8_leads_scalar64(word), expected);
+            assert_eq!(count_utf8_leads_asm64(word), expected);
+        }
     }
 }
