@@ -209,11 +209,54 @@ pub enum ExecutionVerdict {
     DeniedEpochMismatch,
 }
 
+/// Volatile byte-wise zeroization guarded by a `SeqCst` compiler fence so LLVM
+/// dead-store elimination cannot elide secret scrubbing in `Drop`.
+#[inline(never)]
+fn zeroize_bytes_volatile<T>(slice: &mut [T]) {
+    let byte_len = std::mem::size_of_val(slice);
+    let ptr = slice.as_mut_ptr() as *mut u8;
+    for i in 0..byte_len {
+        // SAFETY: `ptr.add(i)` is within the valid writable range of `slice`,
+        // and all-zero bytes are a valid bit pattern for the numeric slice types
+        // scrubbed in this module (`u8`, `i8`, `f32`).
+        unsafe {
+            std::ptr::write_volatile(ptr.add(i), 0u8);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Validates that a cookie subject token contains no CRLF, whitespace, cookie
+/// delimiter (`;`, `:`, `=`, `,`), or ASCII control characters.
+#[inline]
+fn is_safe_cookie_subject(sub: &str) -> bool {
+    !sub.is_empty()
+        && sub.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && !matches!(b, b';' | b':' | b'=' | b',' | b'"' | b'\\')
+        })
+}
+
+/// Validates that a redirect target is a relative path with no CRLF, control bytes,
+/// or protocol-relative prefix (`//` or `/\`).
+#[inline]
+fn is_safe_redirect_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.starts_with("/\\")
+        && path.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
 /// `honest-auth` gateway state managing single-use 30s bootstrap nonces and ticket verification.
 pub struct HonestAuthState {
     master_key: [u8; 32],
     /// Single-use bootstrap nonces: `nonce -> (sub, caps, exp_unix)`.
     bootstrap_nonces: HashMap<String, (String, u32, u64)>,
+}
+
+impl Drop for HonestAuthState {
+    fn drop(&mut self) {
+        zeroize_bytes_volatile(&mut self.master_key);
+    }
 }
 
 impl HonestAuthState {
@@ -295,6 +338,9 @@ impl HonestAuthState {
     /// Intercepts a leaked `?token=` query string, burns the single-use nonce immediately,
     /// sets an `HttpOnly; Secure; SameSite=Strict` `__Host-honest_cap` cookie, and issues a
     /// `303 See Other` redirect to `clean_path`.
+    ///
+    /// Rejects any `\r`/`\n`, control character, or cookie attribute delimiter in `sub` or
+    /// `clean_path` to prevent HTTP response splitting and CRLF header injection.
     pub fn exchange_bootstrap_token(
         &mut self,
         clean_path: &str,
@@ -303,7 +349,7 @@ impl HonestAuthState {
         prev_root: [u8; 32],
     ) -> BootstrapExchangeResponse {
         if let Some((sub, caps, exp)) = self.bootstrap_nonces.remove(raw_token) {
-            if exp > now_unix {
+            if exp > now_unix && is_safe_cookie_subject(&sub) && is_safe_redirect_path(clean_path) {
                 let ticket = self.sign_ticket(&sub, caps, now_unix, 28_800, prev_root);
                 let mac_hex: String =
                     ticket.mac_tag.iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -500,12 +546,13 @@ impl SovereignProfileVault {
         }
     }
 
-    /// Explicitly zeroes all sensitive buffers in RAM (`ZeroizeOnDrop` contract).
+    /// Explicitly zeroes all sensitive buffers in RAM (`ZeroizeOnDrop` contract) using
+    /// volatile writes and a `SeqCst` compiler fence to resist dead-store elimination.
     pub fn scrub_ram(&mut self) {
-        self.engram_table.fill(0);
-        self.engram_exponents.fill(0);
-        self.kv_arena.fill(0.0);
-        self.engram_key.fill(0);
+        zeroize_bytes_volatile(&mut self.engram_table);
+        zeroize_bytes_volatile(&mut self.engram_exponents);
+        zeroize_bytes_volatile(&mut self.kv_arena);
+        zeroize_bytes_volatile(&mut self.engram_key);
     }
 
     /// Computes the 4 orthogonal slot indices for a 3-gram under this user's private `engram_key`.
@@ -1315,5 +1362,92 @@ mod tests {
         assert!(slot0 < HEAD_CAPACITIES[0]);
         assert_eq!(mux.switch_essence(1), Ok("mahakala-bernagchen"));
         assert_eq!(mux.switch_essence(99), Err("E_ESSENCE_OUT_OF_BOUNDS"));
+    }
+
+    #[test]
+    fn honest_auth_rejects_crlf_and_cookie_injection_and_volatile_scrubs_vault() {
+        let master = [0x42u8; 32];
+        let mut auth = HonestAuthState::new(master);
+        let (linosv_root, _) = derive_learning_genesis();
+
+        // 1. CRLF injection in subject must be rejected with 401 and zero cookie emission
+        auth.issue_bootstrap_nonce(
+            "nonce-crlf-sub",
+            "peter\r\nSet-Cookie: evil=1",
+            CapMask::ReadDream as u32,
+            1_700_000_000,
+            30,
+        );
+        let resp_crlf = auth.exchange_bootstrap_token(
+            "/workspace",
+            "nonce-crlf-sub",
+            1_700_000_010,
+            linosv_root,
+        );
+        assert_eq!(resp_crlf.status_code, 401);
+        assert!(resp_crlf.set_cookie.is_none());
+        assert!(resp_crlf.minted_ticket.is_none());
+
+        // 2. Cookie attribute injection (`;`) in subject must be rejected
+        auth.issue_bootstrap_nonce(
+            "nonce-semi-sub",
+            "peter; Domain=evil.example",
+            CapMask::ReadDream as u32,
+            1_700_000_000,
+            30,
+        );
+        let resp_semi = auth.exchange_bootstrap_token(
+            "/workspace",
+            "nonce-semi-sub",
+            1_700_000_010,
+            linosv_root,
+        );
+        assert_eq!(resp_semi.status_code, 401);
+        assert!(resp_semi.set_cookie.is_none());
+
+        // 3. CRLF / protocol-relative open-redirect in clean_path must be rejected
+        auth.issue_bootstrap_nonce(
+            "nonce-crlf-path",
+            "peter-operator",
+            CapMask::ReadDream as u32,
+            1_700_000_000,
+            30,
+        );
+        let resp_path = auth.exchange_bootstrap_token(
+            "/workspace\r\nX-Injected: yes",
+            "nonce-crlf-path",
+            1_700_000_010,
+            linosv_root,
+        );
+        assert_eq!(resp_path.status_code, 401);
+        assert!(resp_path.redirect_location.is_none());
+        assert!(resp_path.set_cookie.is_none());
+
+        auth.issue_bootstrap_nonce(
+            "nonce-open-redir",
+            "peter-operator",
+            CapMask::ReadDream as u32,
+            1_700_000_000,
+            30,
+        );
+        let resp_redir = auth.exchange_bootstrap_token(
+            "//evil.example/steal",
+            "nonce-open-redir",
+            1_700_000_010,
+            linosv_root,
+        );
+        assert_eq!(resp_redir.status_code, 401);
+        assert!(resp_redir.redirect_location.is_none());
+
+        // 4. Volatile scrub_ram zeroes all sensitive buffers including kv_arena & exponents
+        let mut vault = SovereignProfileVault::new_isolated(&master, "scrub-check");
+        vault.engram_table[0] = 99;
+        vault.engram_exponents[0] = 7;
+        vault.kv_arena[0] = f32::from_bits(0x3f80_0000);
+        vault.scrub_ram();
+        assert!(vault.engram_table.iter().all(|&b| b == 0));
+        assert!(vault.engram_exponents.iter().all(|&b| b == 0));
+        assert!(vault.kv_arena.iter().all(|v| v.to_bits() == 0));
+        assert_eq!(vault.engram_key, [0u8; 32]);
     }
 }

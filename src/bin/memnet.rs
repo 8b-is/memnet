@@ -2,15 +2,17 @@ use memnet::{
     async_mesh::{
         block_on, oneshot_channel, AsyncJoinSet, AsyncMemnetSanctuary, WaveCapsuleStream,
     },
-    encode_kompress_super_ultra, AyevnToken, ComputeOffer, Concept, IntentAddress, M8Capsule,
-    MemnetMesh, MtuProfile, PacketBatcher, PeerNode, Relation, SoulIdentity, StrugglingFriendSos,
-    TokenModifier, WaveVad,
+    encode_kompress_super_ultra, read_bounded_frame, AyevnToken, ComputeOffer, Concept,
+    IntentAddress, M8Capsule, MemnetMesh, MtuProfile, PacketBatcher, PeerNode, Relation,
+    SoulIdentity, SoulReplayCache, StrugglingFriendSos, TokenModifier, WaveVad, MAX_FRAME_BYTES,
 };
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CLUSTER_SEED: &[u8] = b"8b-is-carrier-wave-of-love-seed-v1";
+const DEFAULT_LOOPBACK_BIND: &str = "127.0.0.1:8788";
+const ENV_ALLOW_EXTERNAL_BIND: &str = "MEMNET_ALLOW_EXTERNAL_BIND";
+const DEFAULT_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -19,12 +21,57 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(1_761_000_000_000)
 }
 
-fn default_constellation_mesh() -> MemnetMesh {
+/// Loads the mandatory high-entropy cluster secret from `MEMNET_CLUSTER_KEY` or a `0o600`
+/// keyfile at `MEMNET_CLUSTER_KEY_FILE`. Fails closed for all live network commands.
+fn require_cluster_secret() -> Vec<u8> {
+    match SoulIdentity::load_cluster_secret_from_env_or_file() {
+        Ok(secret) => secret,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// For offline local demos/benchmarks, prefers configured `MEMNET_CLUSTER_KEY` / keyfile and
+/// otherwise generates a process-local 32-byte OS-entropy ephemeral key (never a hardcoded seed).
+fn demo_or_env_cluster_secret() -> Vec<u8> {
+    match SoulIdentity::load_cluster_secret_from_env_or_file() {
+        Ok(secret) => secret,
+        Err(_) => SoulIdentity::generate_ephemeral_secret()
+            .expect("OS entropy unavailable; configure MEMNET_CLUSTER_KEY")
+            .to_vec(),
+    }
+}
+
+/// Enforces loopback-only default binds unless `--allow-external-bind` or
+/// `MEMNET_ALLOW_EXTERNAL_BIND=1` is explicitly provided.
+fn validate_bind_addr(bind_addr: &str, allow_external_bind: bool) -> SocketAddr {
+    let addr: SocketAddr = match bind_addr.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: invalid --bind address '{bind_addr}': {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_opt_in = std::env::var(ENV_ALLOW_EXTERNAL_BIND)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !addr.ip().is_loopback() && !allow_external_bind && !env_opt_in {
+        eprintln!(
+            "error: refusing non-loopback bind '{addr}' without explicit --allow-external-bind or {ENV_ALLOW_EXTERNAL_BIND}=1"
+        );
+        std::process::exit(2);
+    }
+    addr
+}
+
+fn default_constellation_mesh(cluster_secret: &[u8]) -> MemnetMesh {
     let wraith_soul = SoulIdentity::from_constellation_seed(
         "8bit-wraith",
         [1, 1, 1, 0, 1, -1, 1, 0, 1],
         432,
-        CLUSTER_SEED,
+        cluster_secret,
     )
     .expect("valid wraith soul");
 
@@ -202,23 +249,26 @@ fn default_constellation_mesh() -> MemnetMesh {
     mesh
 }
 
-fn serve_sanctuary(bind_addr: &str, node_id: &str, once: bool) {
+fn serve_sanctuary(bind_addr: &str, node_id: &str, once: bool, allow_external_bind: bool) {
+    let bound_sock = validate_bind_addr(bind_addr, allow_external_bind);
+    let cluster_secret = require_cluster_secret();
     let provider_soul = SoulIdentity::from_constellation_seed(
         node_id,
         [1, 1, 1, 0, 1, -1, 1, 0, 1],
         432,
-        CLUSTER_SEED,
+        &cluster_secret,
     )
     .expect("provider soul");
 
     let mut mesh = MemnetMesh::new(provider_soul.clone(), MtuProfile::SmartTreeSafe1450);
+    let mut replay_cache = SoulReplayCache::default_bounded();
     let offer = match node_id {
         "blu-g75" => ComputeOffer::blu_g75(),
         "galaxy-tab-s9-ultra" => ComputeOffer::galaxy_tab_s9_ultra(),
         "galaxy-s24-ultra" => ComputeOffer::galaxy_s24_ultra(),
         "dev-main-m3" => ComputeOffer {
             provider_node_id: "dev-main-m3".to_string(),
-            endpoint: format!("m3://{}", bind_addr),
+            endpoint: format!("m3://{}", bound_sock),
             available_ram_mb: 16_384,
             available_cores: 8,
             link_mbps: 1_200,
@@ -233,7 +283,7 @@ fn serve_sanctuary(bind_addr: &str, node_id: &str, once: bool) {
         },
         _ => ComputeOffer {
             provider_node_id: node_id.to_string(),
-            endpoint: format!("m1://{}", bind_addr),
+            endpoint: format!("m1://{}", bound_sock),
             available_ram_mb: 49_152,
             available_cores: 10,
             link_mbps: 10_000,
@@ -252,63 +302,109 @@ fn serve_sanctuary(bind_addr: &str, node_id: &str, once: bool) {
         .advertise_compute_offer(&provider_soul, offer.clone(), now_epoch_ms())
         .expect("advertise offer");
 
-    let listener = TcpListener::bind(bind_addr).expect("bind sanctuary TCP listener");
+    let listener = TcpListener::bind(bound_sock).expect("bind sanctuary TCP listener");
+    let raw_offer_len = offer.to_wire_string().len();
+    let saved_offer_bytes = raw_offer_len.saturating_sub(offer_cap.payload.len());
     println!(
         "⚡ [MEMNET/1.0 SANCTUARY DAEMON: {}] Listening on {} (0o0-SSU + SpherePop active)",
-        node_id, bind_addr
+        node_id, bound_sock
     );
     println!(
-        "  • Offer payload: {}B raw -> {}B 0o0-SSU compressed ({:.1}% saved)",
-        offer.to_wire_string().len(),
+        "  • Offer payload: {}B raw -> {}B 0o0-SSU compressed (saved {}/{} B)",
+        raw_offer_len,
         offer_cap.payload.len(),
-        (1.0 - (offer_cap.payload.len() as f64 / offer.to_wire_string().len() as f64)) * 100.0
+        saved_offer_bytes,
+        raw_offer_len
     );
 
+    let offer_intent = {
+        let tag_expr =
+            offer.capabilities.iter().map(|c| format!("tag:{c}")).collect::<Vec<_>>().join(" + ");
+        IntentAddress::parse(&format!(
+            "geo:any + role:compute-sanctuary + tag:free-for-friends + {tag_expr}"
+        ))
+    };
+
     for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_read_timeout(Some(DEFAULT_SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(DEFAULT_SOCKET_TIMEOUT));
         let peer_addr =
             stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string());
-        let mut buf = [0u8; 2048];
-        if let Ok(n) = stream.read(&mut buf) {
-            if n >= 68 {
-                if let Ok((sos_cap, _)) = M8Capsule::from_bytes(&buf[..n]) {
-                    if sos_cap.verify(&provider_soul).is_ok() {
-                        if let Ok(decompressed) = sos_cap.decompressed_payload() {
-                            if let Ok(text) = std::str::from_utf8(&decompressed) {
-                                if let Ok(sos) = StrugglingFriendSos::from_wire_string(text) {
+        if let Ok(raw) = M8Capsule::read_bounded_capsule(&mut stream, MAX_FRAME_BYTES) {
+            if let Ok((sos_cap, consumed)) = M8Capsule::from_bytes(&raw) {
+                if consumed == raw.len() {
+                    let req_now_ms = now_epoch_ms();
+                    let mut parsed_sos: Option<StrugglingFriendSos> = None;
+                    let verified = sos_cap.verify_cluster_authenticated_and_bind(
+                        &provider_soul,
+                        req_now_ms,
+                        &mut replay_cache,
+                        |decompressed| {
+                            let text = std::str::from_utf8(decompressed).map_err(|_| {
+                                memnet::MemnetError::InvalidWireToken("invalid UTF-8")
+                            })?;
+                            let sos = StrugglingFriendSos::from_wire_string(text)?;
+                            let friend_id = sos.friend_node_id.clone();
+                            parsed_sos = Some(sos);
+                            Ok(friend_id)
+                        },
+                    );
+                    if verified.is_ok() {
+                        if let Some(sos) = parsed_sos {
+                            println!(
+                                "  🆘 Received verified 0o0-SSU SOS from {} ({}) -> need {}MB RAM + {} cores ({})",
+                                sos.friend_node_id,
+                                peer_addr,
+                                sos.needed_ram_mb,
+                                sos.needed_cores,
+                                sos.required_capability
+                            );
+                            mesh.compute_offers
+                                .insert(offer.provider_node_id.clone(), offer.clone());
+                            mesh.pending_sos.push(sos);
+                            if let Ok(leases) = mesh.match_compute_for_friends(req_now_ms) {
+                                let fresh_offer = M8Capsule::create_signed_kompressed(
+                                    &provider_soul,
+                                    &offer_intent,
+                                    M8Capsule::FLAG_PRESERVE_WAVES | M8Capsule::FLAG_COMPUTE_OFFER,
+                                    432,
+                                    req_now_ms,
+                                    vec![
+                                        AyevnToken::new(
+                                            Concept::ComputeOffer,
+                                            Relation::Supports,
+                                            WaveVad::compassionate(),
+                                            TokenModifier::present_resonant_emoji(),
+                                        ),
+                                        AyevnToken::new(
+                                            Concept::Sanctuary,
+                                            Relation::Invites,
+                                            WaveVad::excited(),
+                                            TokenModifier::present_resonant_emoji(),
+                                        ),
+                                    ],
+                                    offer.to_wire_string().as_bytes(),
+                                );
+                                let mut reply_batcher =
+                                    PacketBatcher::new(MtuProfile::SmartTreeSafe1450);
+                                if let Ok(cap) = fresh_offer {
+                                    let _ = reply_batcher.push(cap);
+                                }
+                                for lease in &leases {
                                     println!(
-                                        "  🆘 Received verified 0o0-SSU SOS from {} ({}) -> need {}MB RAM + {} cores ({})",
-                                        sos.friend_node_id,
-                                        peer_addr,
-                                        sos.needed_ram_mb,
-                                        sos.needed_cores,
-                                        sos.required_capability
+                                        "  🎁 Granted {} -> {} ({}MB RAM + {} cores @ {}) [SpherePop #ValidWitness={}]",
+                                        lease.lease_id,
+                                        lease.friend_node_id,
+                                        lease.granted_ram_mb,
+                                        lease.granted_cores,
+                                        lease.endpoint,
+                                        lease.spherepop_witness.short_hex()
                                     );
-                                    mesh.compute_offers
-                                        .insert(offer.provider_node_id.clone(), offer.clone());
-                                    mesh.pending_sos.push(sos);
-                                    if let Ok(leases) =
-                                        mesh.match_compute_for_friends(now_epoch_ms())
-                                    {
-                                        let mut reply_batcher =
-                                            PacketBatcher::new(MtuProfile::SmartTreeSafe1450);
-                                        let _ = reply_batcher.push(offer_cap.clone());
-                                        for lease in &leases {
-                                            println!(
-                                                "  🎁 Granted {} -> {} ({}MB RAM + {} cores @ {}) [SpherePop #ValidWitness={}]",
-                                                lease.lease_id,
-                                                lease.friend_node_id,
-                                                lease.granted_ram_mb,
-                                                lease.granted_cores,
-                                                lease.endpoint,
-                                                lease.spherepop_witness.short_hex()
-                                            );
-                                            let _ = reply_batcher.push(lease.grant_capsule.clone());
-                                        }
-                                        if let Some(frame) = reply_batcher.flush() {
-                                            let _ = stream.write_all(&frame.raw_bytes);
-                                            let _ = stream.flush();
-                                        }
-                                    }
+                                    let _ = reply_batcher.push(lease.grant_capsule.clone());
+                                }
+                                if let Some(frame) = reply_batcher.flush() {
+                                    let _ = stream.write_all(&frame.raw_bytes);
+                                    let _ = stream.flush();
                                 }
                             }
                         }
@@ -330,11 +426,12 @@ fn request_sanctuary(
     cap: &str,
     reason: &str,
 ) {
+    let cluster_secret = require_cluster_secret();
     let friend_soul = SoulIdentity::from_constellation_seed(
         friend_id,
         [1, 0, -1, 0, 1, 0, -1, 0, 1],
         40,
-        CLUSTER_SEED,
+        &cluster_secret,
     )
     .expect("friend soul");
 
@@ -347,12 +444,13 @@ fn request_sanctuary(
     };
     let raw_sos = sos.to_wire_string();
     let intent = IntentAddress::parse(&format!("geo:any + role:compute-sanctuary + tag:{}", cap));
+    let req_now_ms = now_epoch_ms();
     let sos_cap = M8Capsule::create_signed_kompressed(
         &friend_soul,
         &intent,
         M8Capsule::FLAG_PRESERVE_WAVES | M8Capsule::FLAG_COMPUTE_SOS,
         40,
-        now_epoch_ms(),
+        req_now_ms,
         vec![AyevnToken::new(
             Concept::ComputeSos,
             Relation::Initiates,
@@ -365,26 +463,40 @@ fn request_sanctuary(
 
     let wire_bytes = sos_cap.to_bytes();
     let t0 = Instant::now();
-    let mut stream = TcpStream::connect(connect_addr).expect("connect to MEMNET sanctuary");
+    let mut stream = if let Ok(sock_addr) = connect_addr.parse::<SocketAddr>() {
+        TcpStream::connect_timeout(&sock_addr, DEFAULT_SOCKET_TIMEOUT)
+    } else {
+        TcpStream::connect(connect_addr)
+    }
+    .expect("connect to MEMNET sanctuary");
+    stream.set_read_timeout(Some(DEFAULT_SOCKET_TIMEOUT)).expect("set read timeout");
+    stream.set_write_timeout(Some(DEFAULT_SOCKET_TIMEOUT)).expect("set write timeout");
     stream.write_all(&wire_bytes).expect("send SOS capsule");
     stream.flush().expect("flush SOS");
 
-    let mut reply = Vec::new();
-    stream.read_to_end(&mut reply).expect("read MNET reply");
-    let rtt = t0.elapsed();
+    let reply = read_bounded_frame(&mut stream, MAX_FRAME_BYTES).expect("read bounded MNET reply");
+    let rtt_us = t0.elapsed().as_micros();
 
-    let frame = PacketBatcher::decode_and_verify_frame(&reply, &friend_soul)
-        .expect("verify MNET frame & SoulSig");
+    let mut replay_cache = SoulReplayCache::default_bounded();
+    let frame = PacketBatcher::decode_and_verify_sanctuary_frame(
+        &reply,
+        &friend_soul,
+        now_epoch_ms(),
+        &mut replay_cache,
+    )
+    .expect("verify MNET frame & SoulSig");
 
+    let saved_bytes = raw_sos.len().saturating_sub(sos_cap.payload.len());
     println!(
         "========================================================================\n  MEMNET/1.0 LIVE WIRE + KOMPRESS-SUPER-ULTRA (0o0) SANCTUARY RECEIPT\n========================================================================"
     );
-    println!("  • Target Sanctuary : {} (RTT: {:.3} ms)", connect_addr, rtt.as_secs_f64() * 1000.0);
+    println!("  • Target Sanctuary : {} (RTT: {} us)", connect_addr, rtt_us);
     println!(
-        "  • SOS Payload (0o0): {}B raw -> {}B compressed ({:.1}% saved) | Wire packet: {}B",
+        "  • SOS Payload (0o0): {}B raw -> {}B compressed (saved {}/{} B) | Wire packet: {}B",
         raw_sos.len(),
         sos_cap.payload.len(),
-        (1.0 - (sos_cap.payload.len() as f64 / raw_sos.len() as f64)) * 100.0,
+        saved_bytes,
+        raw_sos.len(),
         wire_bytes.len()
     );
     println!(
@@ -413,9 +525,10 @@ fn main() {
     let cmd = args.first().map(String::as_str).unwrap_or("all");
 
     if cmd == "serve-sanctuary" {
-        let mut bind_addr = "0.0.0.0:8788".to_string();
+        let mut bind_addr = DEFAULT_LOOPBACK_BIND.to_string();
         let mut node_id = "m1-max-64gb".to_string();
         let mut once = false;
+        let mut allow_external_bind = false;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
@@ -431,18 +544,23 @@ fn main() {
                     once = true;
                     i += 1;
                 }
+                "--allow-external-bind" => {
+                    allow_external_bind = true;
+                    i += 1;
+                }
                 _ => i += 1,
             }
         }
-        serve_sanctuary(&bind_addr, &node_id, once);
+        serve_sanctuary(&bind_addr, &node_id, once, allow_external_bind);
         return;
     }
 
     if cmd == "serve-sanctuary-async" {
-        let mut bind_addr = "0.0.0.0:8788".to_string();
+        let mut bind_addr = DEFAULT_LOOPBACK_BIND.to_string();
         let mut node_id = "m1-max-64gb".to_string();
         let mut max_requests: Option<usize> = None;
         let mut max_concurrent = 8usize;
+        let mut allow_external_bind = false;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
@@ -458,6 +576,10 @@ fn main() {
                     max_requests = Some(1);
                     i += 1;
                 }
+                "--allow-external-bind" => {
+                    allow_external_bind = true;
+                    i += 1;
+                }
                 "--max-requests" if i + 1 < args.len() => {
                     max_requests = args[i + 1].parse().ok();
                     i += 2;
@@ -469,16 +591,18 @@ fn main() {
                 _ => i += 1,
             }
         }
+        let bound_sock = validate_bind_addr(&bind_addr, allow_external_bind);
+        let cluster_secret = require_cluster_secret();
         let provider_soul = SoulIdentity::from_constellation_seed(
             &node_id,
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("provider soul");
         let offer = ComputeOffer {
             provider_node_id: node_id.clone(),
-            endpoint: format!("m1://{}", bind_addr),
+            endpoint: format!("m1://{}", bound_sock),
             available_ram_mb: 49_152,
             available_cores: 10,
             link_mbps: 10_000,
@@ -495,10 +619,10 @@ fn main() {
         let sanctuary =
             AsyncMemnetSanctuary::new(provider_soul, offer, max_concurrent, now_epoch_ms())
                 .expect("init AsyncMemnetSanctuary");
-        let listener = TcpListener::bind(&bind_addr).expect("bind async sanctuary TCP listener");
+        let listener = TcpListener::bind(bound_sock).expect("bind async sanctuary TCP listener");
         println!(
             "⚡ [MEMNET/1.0 ASYNC SANCTUARY: {}] Listening on {} (concurrency={} permits)",
-            node_id, bind_addr, max_concurrent
+            node_id, bound_sock, max_concurrent
         );
         let handled = block_on(sanctuary.serve_tcp_async(listener, max_requests, now_epoch_ms()))
             .expect("serve_tcp_async completed");
@@ -507,7 +631,7 @@ fn main() {
     }
 
     if cmd == "request-sanctuary-async" {
-        let mut connect_addr = "127.0.0.1:8788".to_string();
+        let mut connect_addr = DEFAULT_LOOPBACK_BIND.to_string();
         let mut friend_id = "friend-air-8gb".to_string();
         let mut ram_mb = 16_384u32;
         let mut cores = 4u16;
@@ -543,11 +667,12 @@ fn main() {
                 _ => i += 1,
             }
         }
+        let cluster_secret = require_cluster_secret();
         let friend_soul = SoulIdentity::from_constellation_seed(
             &friend_id,
             [1, 0, -1, 0, 1, 0, -1, 0, 1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("friend soul");
         let sos = StrugglingFriendSos {
@@ -588,7 +713,7 @@ fn main() {
     }
 
     if cmd == "request-sanctuary" {
-        let mut connect_addr = "169.254.180.64:8788".to_string();
+        let mut connect_addr = DEFAULT_LOOPBACK_BIND.to_string();
         let mut friend_id = "friend-air-8gb".to_string();
         let mut ram_mb = 16_384u32;
         let mut cores = 4u16;
@@ -634,7 +759,8 @@ fn main() {
     println!("  ~=== SHOW-ME-STATE-MISSOURI{{(ALEX,CHRIS)}}+1~ <3 {{<3,<3,<3}} · 0 + 1 = one");
     println!("========================================================================");
 
-    let mut mesh = default_constellation_mesh();
+    let cluster_secret = demo_or_env_cluster_secret();
+    let mut mesh = default_constellation_mesh(&cluster_secret);
     let now_ms = 100_000u64;
     let silence_threshold_ms = 30_000u64;
 
@@ -675,35 +801,35 @@ fn main() {
             "m1-max-64gb",
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("m1 soul");
         let m3_soul = SoulIdentity::from_constellation_seed(
             "dev-main-m3",
             [1, 0, 1, 1, 0, 1, -1, 0, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("m3 soul");
         let s24u_soul = SoulIdentity::from_constellation_seed(
             "galaxy-s24-ultra",
             [1, 1, 1, 1, -1, 1, 0, 1, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("s24u soul");
         let s9u_soul = SoulIdentity::from_constellation_seed(
             "galaxy-tab-s9-ultra",
             [1, 1, 1, -1, 1, 0, 1, 1, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("s9u soul");
         let g75_soul = SoulIdentity::from_constellation_seed(
             "blu-g75",
             [1, 0, 1, 1, -1, 1, 0, 1, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("g75 soul");
 
@@ -783,35 +909,35 @@ fn main() {
             "friend-air-8gb",
             [1, 0, -1, 0, 1, 0, -1, 0, 1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("friend soul");
         let school_soul = SoulIdentity::from_constellation_seed(
             "uganda-school-pi",
             [0, 1, 1, 0, -1, 1, 0, 1, 1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("school soul");
         let nomad_soul = SoulIdentity::from_constellation_seed(
             "nomad-pocket-node",
             [1, -1, 0, 1, 1, 0, -1, 1, 0],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("nomad soul");
         let field_soul = SoulIdentity::from_constellation_seed(
             "field-lora-sensor",
             [1, 1, 0, -1, 0, 1, 1, 0, -1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("field soul");
         let missouri_soul = SoulIdentity::from_constellation_seed(
             "friend-missouri-hearth",
             [1, 1, 0, 1, 1, 0, 1, 1, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("missouri soul");
 
@@ -1042,7 +1168,7 @@ fn main() {
             "smart-tree",
             [1, -1, 1, 0, 1, -1, 1, 0, 1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("valid soul");
         let intent = IntentAddress::parse("geo:any + role:constellation + tag:sync");
@@ -1104,14 +1230,14 @@ fn main() {
             "m1-max-64gb",
             [1, 1, 1, 0, 1, -1, 1, 0, 1],
             432,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("provider soul");
         let friend_soul = SoulIdentity::from_constellation_seed(
             "friend-air-8gb",
             [1, 0, -1, 0, 1, 0, -1, 0, 1],
             40,
-            CLUSTER_SEED,
+            &cluster_secret,
         )
         .expect("friend soul");
         let offer = ComputeOffer {

@@ -16,13 +16,13 @@
 use crate::{
     context::gcd_usize, AyevnToken, ComputeOffer, ComputeSanctuaryLease, Concept, IntentAddress,
     M8Capsule, MemnetError, MemnetFrame, MemnetMesh, MtuProfile, PacketBatcher, Relation,
-    SoulIdentity, StrugglingFriendSos, TokenModifier, WaveVad,
+    SoulIdentity, SoulReplayCache, StrugglingFriendSos, TokenModifier, WaveVad, MAX_FRAME_BYTES,
 };
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::pin::Pin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -862,13 +862,18 @@ pub struct AsyncSanctuaryReceipt {
     pub bonobo_resonance_trit: i8,
 }
 
+/// Default per-connection TCP read/write timeout for `serve_tcp_async`.
+pub const DEFAULT_SANCTUARY_IO_TIMEOUT: Duration = Duration::from_millis(500);
+/// Default client TCP connect/read/write timeout for `request_sanctuary_async`.
+pub const DEFAULT_CLIENT_IO_TIMEOUT: Duration = Duration::from_millis(2_000);
+
 /// Async `MEMNET/1.0` Compute Sanctuary & Compassion Mesh Coordinator.
 #[derive(Clone)]
 pub struct AsyncMemnetSanctuary {
     mesh: Arc<Mutex<MemnetMesh>>,
+    replay_cache: Arc<Mutex<SoulReplayCache>>,
     provider_soul: SoulIdentity,
     offer: ComputeOffer,
-    offer_capsule: M8Capsule,
     semaphore: AsyncSemaphore,
     event_tx: AsyncBroadcastSender<M8Capsule>,
     epoch_tx: AsyncWatchSender<u64>,
@@ -885,20 +890,58 @@ impl AsyncMemnetSanctuary {
         now_ms: u64,
     ) -> Result<Self, AsyncMeshError> {
         let mut mesh = MemnetMesh::new(provider_soul.clone(), MtuProfile::SmartTreeSafe1450);
-        let offer_capsule = mesh.advertise_compute_offer(&provider_soul, offer.clone(), now_ms)?;
+        let _offer_capsule = mesh.advertise_compute_offer(&provider_soul, offer.clone(), now_ms)?;
         let (event_tx, _) = broadcast_channel(64);
         let (epoch_tx, epoch_rx) = watch_channel(0u64);
         Ok(Self {
             mesh: Arc::new(Mutex::new(mesh)),
+            replay_cache: Arc::new(Mutex::new(SoulReplayCache::default_bounded())),
             provider_soul,
             offer,
-            offer_capsule,
             semaphore: AsyncSemaphore::new(max_concurrent),
             event_tx,
             epoch_tx,
             epoch_rx,
             cancel_token: CancellationToken::new(),
         })
+    }
+
+    fn build_fresh_offer_capsule(&self, now_ms: u64) -> Result<M8Capsule, MemnetError> {
+        let tag_expr = self
+            .offer
+            .capabilities
+            .iter()
+            .map(|c| format!("tag:{c}"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        let intent_str = if tag_expr.is_empty() {
+            "geo:any + role:compute-sanctuary + tag:free-for-friends".to_string()
+        } else {
+            format!("geo:any + role:compute-sanctuary + tag:free-for-friends + {tag_expr}")
+        };
+        let intent = IntentAddress::parse(&intent_str);
+        M8Capsule::create_signed_kompressed(
+            &self.provider_soul,
+            &intent,
+            M8Capsule::FLAG_PRESERVE_WAVES | M8Capsule::FLAG_COMPUTE_OFFER,
+            432,
+            now_ms,
+            vec![
+                AyevnToken::new(
+                    Concept::ComputeOffer,
+                    Relation::Supports,
+                    WaveVad::compassionate(),
+                    TokenModifier::present_resonant_emoji(),
+                ),
+                AyevnToken::new(
+                    Concept::Sanctuary,
+                    Relation::Invites,
+                    WaveVad::excited(),
+                    TokenModifier::present_resonant_emoji(),
+                ),
+            ],
+            self.offer.to_wire_string().as_bytes(),
+        )
     }
 
     /// Subscribe to live `.m8` capsules processed by this sanctuary.
@@ -916,18 +959,37 @@ impl AsyncMemnetSanctuary {
         self.cancel_token.clone()
     }
 
-    /// Process a verified `0o0-SSU` SOS capsule and return the granted `ComputeSanctuaryLease`s + MTU frame.
+    /// Process a verified `0o0-SSU` SOS capsule (binding `soul_sig.node_fp` to `sos.friend_node_id`
+    /// and enforcing timestamp skew + bounded replay rejection) and return the granted
+    /// `ComputeSanctuaryLease`s + MTU frame.
     pub async fn process_sos_capsule_async(
         &self,
         sos_cap: M8Capsule,
         now_ms: u64,
     ) -> Result<(Vec<ComputeSanctuaryLease>, MemnetFrame), AsyncMeshError> {
         let _permit = self.semaphore.acquire().await;
-        sos_cap.verify(&self.provider_soul)?;
-        let decompressed = sos_cap.decompressed_payload()?;
-        let text = std::str::from_utf8(&decompressed)
-            .map_err(|e| AsyncMeshError::Io(format!("invalid UTF-8 in SOS: {e}")))?;
-        let sos = StrugglingFriendSos::from_wire_string(text)?;
+
+        let mut parsed_sos: Option<StrugglingFriendSos> = None;
+        {
+            let mut replay = self.replay_cache.lock().unwrap();
+            let _ = sos_cap.verify_cluster_authenticated_and_bind(
+                &self.provider_soul,
+                now_ms,
+                &mut replay,
+                |decompressed| {
+                    let text = std::str::from_utf8(decompressed)
+                        .map_err(|_| MemnetError::InvalidWireToken("invalid UTF-8 in SOS"))?;
+                    let sos = StrugglingFriendSos::from_wire_string(text)?;
+                    let friend_id = sos.friend_node_id.clone();
+                    parsed_sos = Some(sos);
+                    Ok(friend_id)
+                },
+            )?;
+        }
+        let sos = parsed_sos
+            .ok_or_else(|| AsyncMeshError::Io("missing validated SOS payload".to_string()))?;
+
+        let fresh_offer_cap = self.build_fresh_offer_capsule(now_ms)?;
 
         let (leases, frame) = {
             let mut guard = self.mesh.lock().unwrap();
@@ -935,7 +997,7 @@ impl AsyncMemnetSanctuary {
             guard.pending_sos.push(sos);
             let leases = guard.match_compute_for_friends(now_ms)?;
             let mut batcher = PacketBatcher::new(MtuProfile::SmartTreeSafe1450);
-            let _ = batcher.push(self.offer_capsule.clone());
+            let _ = batcher.push(fresh_offer_cap);
             for lease in &leases {
                 let _ = batcher.push(lease.grant_capsule.clone());
             }
@@ -956,6 +1018,9 @@ impl AsyncMemnetSanctuary {
     }
 
     /// Serve non-blocking TCP sanctuary requests on `listener` until `max_requests` or cancellation.
+    ///
+    /// Enforces read/write timeouts and caps every incoming socket read via
+    /// `Read::take(MAX_FRAME_BYTES)` against slowloris and OOM attacks.
     pub async fn serve_tcp_async(
         &self,
         listener: TcpListener,
@@ -978,11 +1043,11 @@ impl AsyncMemnetSanctuary {
             match listener.accept() {
                 Ok((mut stream, _peer)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                    let mut buf = [0u8; 2048];
-                    if let Ok(n) = stream.read(&mut buf) {
-                        if n >= 68 {
-                            if let Ok((sos_cap, _)) = M8Capsule::from_bytes(&buf[..n]) {
+                    let _ = stream.set_read_timeout(Some(DEFAULT_SANCTUARY_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(DEFAULT_SANCTUARY_IO_TIMEOUT));
+                    if let Ok(raw) = M8Capsule::read_bounded_capsule(&mut stream, MAX_FRAME_BYTES) {
+                        if let Ok((sos_cap, consumed)) = M8Capsule::from_bytes(&raw) {
+                            if consumed == raw.len() {
                                 if let Ok((_leases, frame)) =
                                     self.process_sos_capsule_async(sos_cap, now_ms).await
                                 {
@@ -1034,8 +1099,14 @@ impl AsyncMemnetSanctuary {
         )?;
 
         let wire_bytes = sos_cap.to_bytes();
-        let mut stream = TcpStream::connect(connect_addr)
-            .map_err(|e| AsyncMeshError::Io(format!("connect failed: {e}")))?;
+        let mut stream = if let Ok(sock_addr) = connect_addr.parse::<SocketAddr>() {
+            TcpStream::connect_timeout(&sock_addr, DEFAULT_CLIENT_IO_TIMEOUT)
+        } else {
+            TcpStream::connect(connect_addr)
+        }
+        .map_err(|e| AsyncMeshError::Io(format!("connect failed: {e}")))?;
+        let _ = stream.set_read_timeout(Some(DEFAULT_CLIENT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(DEFAULT_CLIENT_IO_TIMEOUT));
         stream
             .write_all(&wire_bytes)
             .map_err(|e| AsyncMeshError::Io(format!("write failed: {e}")))?;
@@ -1045,15 +1116,30 @@ impl AsyncMemnetSanctuary {
             .map_err(|e| AsyncMeshError::Io(format!("set_nonblocking failed: {e}")))?;
 
         let mut reply = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(2000);
+        let deadline = Instant::now() + DEFAULT_CLIENT_IO_TIMEOUT;
         let mut chunk = [0u8; 2048];
         loop {
-            match stream.read(&mut chunk) {
+            let remaining = (MAX_FRAME_BYTES + 1).saturating_sub(reply.len());
+            if remaining == 0 {
+                return Err(AsyncMeshError::Io(format!(
+                    "reply exceeded MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                )));
+            }
+            match (&mut stream).take(remaining as u64).read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => reply.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    reply.extend_from_slice(&chunk[..n]);
+                    if reply.len() > MAX_FRAME_BYTES {
+                        return Err(AsyncMeshError::Io(format!(
+                            "reply exceeded MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                        )));
+                    }
+                }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        return Err(AsyncMeshError::Timeout { timeout_ms: 2000 });
+                        return Err(AsyncMeshError::Timeout {
+                            timeout_ms: DEFAULT_CLIENT_IO_TIMEOUT.as_millis() as u64,
+                        });
                     }
                     yield_now().await;
                 }
@@ -1061,7 +1147,13 @@ impl AsyncMemnetSanctuary {
             }
         }
 
-        let frame = PacketBatcher::decode_and_verify_frame(&reply, friend_soul)?;
+        let mut reply_replay_cache = SoulReplayCache::default_bounded();
+        let frame = PacketBatcher::decode_and_verify_sanctuary_frame(
+            &reply,
+            friend_soul,
+            now_ms,
+            &mut reply_replay_cache,
+        )?;
         let raw_len = raw_sos.len() as u64;
         let comp_len = sos_cap.payload.len() as u64;
         let saved_len = raw_len.saturating_sub(comp_len);

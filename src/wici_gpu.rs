@@ -28,7 +28,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use crate::{
     sha256, AyevnToken, ComputeOffer, Concept, IntentAddress, M8Capsule, MemnetError, MtuProfile,
@@ -49,6 +50,10 @@ pub const QAT_WINDOW_BYTES: usize = 4096;
 /// Minimum tensor size (`64 KiB`) eligible for hash-based server caching (WiCi §4.1).
 pub const WICI_CACHE_THRESHOLD_BYTES: u64 = 65_536;
 
+/// Maximum initial capacity preallocated by `unpack_ternary_base243` before verifying
+/// incoming packed bytes (hard cap against untrusted length OOM).
+pub const MAX_UNPACK_PREALLOC_TRITS: usize = 65_536;
+
 /// Reduced signed/unsigned exact rational `p/q` (`den > 0`). Zero floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RationalPQ {
@@ -65,49 +70,59 @@ impl RationalPQ {
         if den == 0 {
             return None;
         }
+        if num == 0 {
+            return Some(Self { num: 0, den: 1 });
+        }
         let g = gcd_u64(num.unsigned_abs(), den);
-        Some(Self {
-            num: num / (g as i64),
-            den: den / g,
-        })
+        // Perform signed reduction in `i128` so `num == i64::MIN` with `g == 1 << 63`
+        // never wraps `g as i64` into `-2^63` and flips the sign to `+1`.
+        let rn = (num as i128) / (g as i128);
+        let rd = den / g;
+        let rn = i64::try_from(rn).ok()?;
+        Some(Self { num: rn, den: rd })
     }
 
+    /// Checked negation returning `None` on `i64::MIN` instead of wrapping.
+    pub fn checked_neg(self) -> Option<Self> {
+        Some(Self { num: self.num.checked_neg()?, den: self.den })
+    }
+
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, other: Self) -> Option<Self> {
         let a = (self.num as i128).checked_mul(other.den as i128)?;
         let b = (other.num as i128).checked_mul(self.den as i128)?;
         let d = (self.den as u128).checked_mul(other.den as u128)?;
         let sum = a.checked_add(b)?;
-        let g = gcd_u128(sum.unsigned_abs(), d);
-        let rn = sum / (g as i128);
-        let rd = d / g;
-        if rn < (i64::MIN as i128) || rn > (i64::MAX as i128) || rd > (u64::MAX as u128) {
-            return None;
+        if sum == 0 {
+            return Some(Self { num: 0, den: 1 });
         }
-        Some(Self {
-            num: rn as i64,
-            den: rd as u64,
-        })
+        let g = gcd_u128(sum.unsigned_abs(), d);
+        let g_signed = i128::try_from(g).ok()?;
+        let rn = sum.checked_div(g_signed)?;
+        let rd = d / g;
+        let rn = i64::try_from(rn).ok()?;
+        let rd = u64::try_from(rd).ok()?;
+        Some(Self { num: rn, den: rd })
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, other: Self) -> Option<Self> {
         if other.num == 0 {
             return None;
         }
         let sign: i128 = if other.num < 0 { -1 } else { 1 };
-        let n = (self.num as i128)
-            .checked_mul(other.den as i128)?
-            .checked_mul(sign)?;
+        let n = (self.num as i128).checked_mul(other.den as i128)?.checked_mul(sign)?;
         let d = (self.den as u128).checked_mul(other.num.unsigned_abs() as u128)?;
-        let g = gcd_u128(n.unsigned_abs(), d);
-        let rn = n / (g as i128);
-        let rd = d / g;
-        if rn < (i64::MIN as i128) || rn > (i64::MAX as i128) || rd > (u64::MAX as u128) {
-            return None;
+        if n == 0 {
+            return Some(Self { num: 0, den: 1 });
         }
-        Some(Self {
-            num: rn as i64,
-            den: rd as u64,
-        })
+        let g = gcd_u128(n.unsigned_abs(), d);
+        let g_signed = i128::try_from(g).ok()?;
+        let rn = n.checked_div(g_signed)?;
+        let rd = d / g;
+        let rn = i64::try_from(rn).ok()?;
+        let rd = u64::try_from(rd).ok()?;
+        Some(Self { num: rn, den: rd })
     }
 }
 
@@ -117,7 +132,11 @@ const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
         a = b;
         b = t;
     }
-    if a == 0 { 1 } else { a }
+    if a == 0 {
+        1
+    } else {
+        a
+    }
 }
 
 const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -126,7 +145,11 @@ const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
         a = b;
         b = t;
     }
-    if a == 0 { 1 } else { a }
+    if a == 0 {
+        1
+    } else {
+        a
+    }
 }
 
 /// Hardware profile for a `MEMNET` WiCi GPU Router node.
@@ -267,7 +290,11 @@ impl WiciEdgeClientProfile {
             50
         };
         let bw = (self.wifi_mbps * factor_pct) / 100;
-        if bw == 0 { 1 } else { bw }
+        if bw == 0 {
+            1
+        } else {
+            bw
+        }
     }
 }
 
@@ -425,11 +452,64 @@ impl WiciTraceTriggerFrame64 {
     }
 }
 
+/// Strictly allowlisted subdirectories inside a `WiciNvmeVault`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VaultSubdir {
+    Tensors,
+    MoeExperts,
+    QatWindows,
+    Traces,
+    Receipts,
+}
+
+impl VaultSubdir {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tensors => "tensors",
+            Self::MoeExperts => "moe-experts",
+            Self::QatWindows => "qat-windows",
+            Self::Traces => "traces",
+            Self::Receipts => "receipts",
+        }
+    }
+
+    /// Parses an untrusted subdirectory name against the strict allowlist.
+    pub fn parse(s: &str) -> io::Result<Self> {
+        match s {
+            "tensors" => Ok(Self::Tensors),
+            "moe-experts" => Ok(Self::MoeExperts),
+            "qat-windows" => Ok(Self::QatWindows),
+            "traces" => Ok(Self::Traces),
+            "receipts" => Ok(Self::Receipts),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WiciNvmeVault subdir is not in the strict allowlist",
+            )),
+        }
+    }
+}
+
+/// Validates a vault path identifier (`layer_id`, `node_id`, `mode`) strictly against
+/// `[A-Za-z0-9_-]{1,128}` to eliminate path traversal and injection.
+pub fn validate_vault_identifier(id: &str, field_name: &str) -> io::Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid WiciNvmeVault {field_name}: must match [A-Za-z0-9_-]{{1,128}}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Content-Addressed NVMe Tensor, MoE Expert & 4096B QAT Sub-Window Vault
 /// backed by physical disk storage (e.g. `T-FORCE TM8FPP002T` 1.8 TiB NVMe).
 #[derive(Debug)]
 pub struct WiciNvmeVault {
     pub root_dir: PathBuf,
+    root_canon: PathBuf,
     pub index: BTreeMap<[u8; 32], u64>,
     pub window_hashes: BTreeMap<(String, u32), [u8; 32]>,
     pub cache_hits: u64,
@@ -441,16 +521,34 @@ pub struct WiciNvmeVault {
 }
 
 impl WiciNvmeVault {
-    /// Open or initialize a `WiciNvmeVault` at `root_dir`.
-    pub fn open<P: AsRef<Path>>(root_dir: P) -> std::io::Result<Self> {
+    /// Open or initialize a `WiciNvmeVault` at `root_dir`, canonicalizing `root_dir`
+    /// and enforcing strict containment on all allowlisted subdirectories.
+    pub fn open<P: AsRef<Path>>(root_dir: P) -> io::Result<Self> {
         let root = root_dir.as_ref().to_path_buf();
-        fs::create_dir_all(root.join("tensors"))?;
-        fs::create_dir_all(root.join("moe-experts"))?;
-        fs::create_dir_all(root.join("qat-windows"))?;
-        fs::create_dir_all(root.join("traces"))?;
-        fs::create_dir_all(root.join("receipts"))?;
+        fs::create_dir_all(&root)?;
+        let root_canon = fs::canonicalize(&root)?;
+
+        for subdir in [
+            VaultSubdir::Tensors,
+            VaultSubdir::MoeExperts,
+            VaultSubdir::QatWindows,
+            VaultSubdir::Traces,
+            VaultSubdir::Receipts,
+        ] {
+            let sub_path = root_canon.join(subdir.as_str());
+            fs::create_dir_all(&sub_path)?;
+            let sub_canon = fs::canonicalize(&sub_path)?;
+            if !sub_canon.starts_with(&root_canon) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "WiciNvmeVault subdirectory escapes canonical root_dir",
+                ));
+            }
+        }
+
         Ok(Self {
-            root_dir: root,
+            root_dir: root_canon.clone(),
+            root_canon,
             index: BTreeMap::new(),
             window_hashes: BTreeMap::new(),
             cache_hits: 0,
@@ -462,10 +560,77 @@ impl WiciNvmeVault {
         })
     }
 
+    /// Resolves a filename inside an allowlisted `VaultSubdir` and verifies strict
+    /// canonical containment under `self.root_canon`.
+    fn resolve_contained_path(&self, subdir: VaultSubdir, filename: &str) -> io::Result<PathBuf> {
+        if filename.is_empty()
+            || filename.contains('/')
+            || filename.contains('\\')
+            || filename.contains('\0')
+            || filename == "."
+            || filename == ".."
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid WiciNvmeVault filename",
+            ));
+        }
+        let mut comps = Path::new(filename).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WiciNvmeVault filename must be a single normal path component",
+                ));
+            }
+        }
+
+        let subdir_path = self.root_canon.join(subdir.as_str());
+        let subdir_canon = fs::canonicalize(&subdir_path)?;
+        if !subdir_canon.starts_with(&self.root_canon) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WiciNvmeVault subdir escapes canonical root_dir",
+            ));
+        }
+
+        let target = subdir_canon.join(filename);
+        if target.parent() != Some(subdir_canon.as_path()) || !target.starts_with(&self.root_canon)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WiciNvmeVault target path escapes canonical root_dir",
+            ));
+        }
+
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "WiciNvmeVault refuses to follow symlink target",
+                    ));
+                }
+                let target_canon = fs::canonicalize(&target)?;
+                if !target_canon.starts_with(&self.root_canon) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "WiciNvmeVault target escapes canonical root_dir",
+                    ));
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        Ok(target)
+    }
+
     /// Pack balanced trits `{-1, 0, +1}` into `base-243` (`5 trits/byte`, `3^5 = 243 <= 256`,
     /// `1.585 bits/trit`, `12.80x` compression over FP16/BF16).
     pub fn pack_ternary_base243(trits: &[i8]) -> Result<Vec<u8>, MemnetError> {
-        let mut out = Vec::with_capacity((trits.len() + 4) / 5);
+        let mut out = Vec::with_capacity(trits.len().div_ceil(5));
         for chunk in trits.chunks(5) {
             let mut acc: u8 = 0;
             let mut pow3: u8 = 1;
@@ -485,8 +650,15 @@ impl WiciNvmeVault {
     }
 
     /// Unpack `base-243` bytes back into `len` balanced trits `{-1, 0, +1}`.
+    ///
+    /// Rejects untrusted `len` values exceeding `packed.len() * 5` before allocating and
+    /// caps initial preallocation to prevent OOM DoS.
     pub fn unpack_ternary_base243(packed: &[u8], len: usize) -> Result<Vec<i8>, MemnetError> {
-        let mut out = Vec::with_capacity(len);
+        let max_trits = packed.len().checked_mul(5).ok_or(MemnetError::TruncatedPacket)?;
+        if len > max_trits {
+            return Err(MemnetError::TruncatedPacket);
+        }
+        let mut out = Vec::with_capacity(len.min(MAX_UNPACK_PREALLOC_TRITS));
         for &byte in packed {
             if byte >= 243 {
                 return Err(MemnetError::InvalidTritCrest);
@@ -509,18 +681,15 @@ impl WiciNvmeVault {
         Ok(out)
     }
 
-    /// WiCi §4.1 Tensor Cache Lookup & Store:
-    /// Client computes 32-byte digest `sha256(tensor_bytes)` and queries the GPU Router.
-    /// On a hit, only the 32-byte digest crossed Wi-Fi (`bytes_saved_over_wifi += tensor.len()`).
-    /// On a miss, the tensor is persisted atomically to the NVMe vault.
-    pub fn cache_or_reuse_tensor(
+    /// WiCi §4.1 Tensor Cache Lookup & Store using the strongly-typed `VaultSubdir` allowlist.
+    pub fn cache_or_reuse_tensor_in(
         &mut self,
-        subdir: &str,
+        subdir: VaultSubdir,
         tensor_bytes: &[u8],
-    ) -> std::io::Result<(bool, [u8; 32], PathBuf)> {
+    ) -> io::Result<(bool, [u8; 32], PathBuf)> {
         let digest = sha256(tensor_bytes);
         let hex_name = hex32(&digest);
-        let file_path = self.root_dir.join(subdir).join(format!("{}.b158", hex_name));
+        let file_path = self.resolve_contained_path(subdir, &format!("{hex_name}.b158"))?;
 
         if self.index.contains_key(&digest) || file_path.exists() {
             self.cache_hits += 1;
@@ -534,6 +703,18 @@ impl WiciNvmeVault {
         self.bytes_written_to_nvme += tensor_bytes.len() as u64;
         self.index.insert(digest, tensor_bytes.len() as u64);
         Ok((false, digest, file_path))
+    }
+
+    /// WiCi §4.1 Tensor Cache Lookup & Store:
+    /// Validates `subdir` against the strict [`VaultSubdir`] enum allowlist and enforces
+    /// canonical containment under `root_dir`.
+    pub fn cache_or_reuse_tensor(
+        &mut self,
+        subdir: &str,
+        tensor_bytes: &[u8],
+    ) -> io::Result<(bool, [u8; 32], PathBuf)> {
+        let allowed = VaultSubdir::parse(subdir)?;
+        self.cache_or_reuse_tensor_in(allowed, tensor_bytes)
     }
 
     /// Router-side `O(1)` 32-byte digest lookup (WiCi §4.1):
@@ -550,13 +731,15 @@ impl WiciNvmeVault {
     }
 
     /// QAT 4096B Sub-Window Delta Sync (`upz` `31/32` window reuse × WiCi Training):
-    /// Splits `layer_weights` into `4096B` sub-windows, compares each window's SHA-256
-    /// against the GPU router's NVMe vault, and writes/transmits ONLY the mutated windows!
+    /// Validates `layer_id` against `[A-Za-z0-9_-]{1,128}` and enforces canonical containment
+    /// inside `qat-windows/` before writing mutated windows.
     pub fn sync_qat_subwindows(
         &mut self,
         layer_id: &str,
         layer_weights: &[u8],
-    ) -> std::io::Result<(u32, u32, u32)> {
+    ) -> io::Result<(u32, u32, u32)> {
+        validate_vault_identifier(layer_id, "layer_id")?;
+
         let mut total_windows: u32 = 0;
         let mut reused_windows: u32 = 0;
         let mut dirty_mask: u32 = 0;
@@ -576,10 +759,8 @@ impl WiciNvmeVault {
                 if win_idx < 32 {
                     dirty_mask |= 1u32 << win_idx;
                 }
-                let path = self
-                    .root_dir
-                    .join("qat-windows")
-                    .join(format!("{}_w{:03}.bin", layer_id, win_idx));
+                let filename = format!("{layer_id}_w{win_idx:03}.bin");
+                let path = self.resolve_contained_path(VaultSubdir::QatWindows, &filename)?;
                 fs::write(&path, window)?;
                 self.bytes_written_to_nvme += window.len() as u64;
                 self.window_hashes.insert(key, digest);
@@ -589,9 +770,28 @@ impl WiciNvmeVault {
         Ok((reused_windows, total_windows, dirty_mask))
     }
 
+    /// Writes a validated execution receipt inside `receipts/` with strict `[A-Za-z0-9_-]`
+    /// validation on `client_node_id`, `router_node_id`, and `mode`, plus canonical containment.
+    pub fn write_receipt(
+        &self,
+        client_node_id: &str,
+        router_node_id: &str,
+        mode: &str,
+        body: &str,
+    ) -> io::Result<PathBuf> {
+        validate_vault_identifier(client_node_id, "client_node_id")?;
+        validate_vault_identifier(router_node_id, "router_node_id")?;
+        validate_vault_identifier(mode, "mode")?;
+        let filename = format!("wici_{client_node_id}_to_{router_node_id}_{mode}.txt");
+        let path = self.resolve_contained_path(VaultSubdir::Receipts, &filename)?;
+        fs::write(&path, body)?;
+        Ok(path)
+    }
+
     /// Exact `p/q` QAT sub-window reuse ratio (`reused / checked`, e.g. `31/32`).
     pub fn qat_reuse_ratio_pq(&self) -> Option<RationalPQ> {
-        RationalPQ::new(self.qat_windows_reused as i64, self.qat_windows_checked)
+        let reused = i64::try_from(self.qat_windows_reused).ok()?;
+        RationalPQ::new(reused, self.qat_windows_checked)
     }
 }
 
@@ -663,6 +863,11 @@ impl WiciMemnetSession {
         is_qat_training: bool,
         timestamp_ms: u64,
     ) -> Result<WiciMoeExecutionReceipt, MemnetError> {
+        validate_vault_identifier(&self.client.node_id, "client_node_id")
+            .map_err(|_| MemnetError::InvalidVaultPath("invalid client node_id"))?;
+        validate_vault_identifier(&self.router.node_id, "router_node_id")
+            .map_err(|_| MemnetError::InvalidVaultPath("invalid router node_id"))?;
+
         let total_layers: u16 = 61; // DeepSeek-V3 / R1 671B MoE architecture: 61 layers
         let experts_per_layer: u16 = 256;
         let active_experts: u16 = 8;
@@ -676,11 +881,8 @@ impl WiciMemnetSession {
 
         // After WiCi §4.2.1 Function Batching: each layer's dependent + independent patterns
         // coalesce into 1 batched RTT per layer (forward) or 2 batched RTTs per layer (train).
-        let batched_rtts_per_step: u64 = if is_qat_training {
-            (total_layers as u64) * 2
-        } else {
-            total_layers as u64
-        };
+        let batched_rtts_per_step: u64 =
+            if is_qat_training { (total_layers as u64) * 2 } else { total_layers as u64 };
         let batched_rtts: u64 = batched_rtts_per_step * (steps as u64);
 
         // After WiCi §4.2.2 Trace Replay:
@@ -727,30 +929,24 @@ impl WiciMemnetSession {
         // Naive payload: 32 * 4096B = 131,072 bytes per step
         let naive_bytes: u64 = (32 * QAT_WINDOW_BYTES as u64) * (steps as u64);
         let naive_fixed_us = local_us + naive_driver_rtts * rtt_us;
-        let naive_step_latency_us_pq = RationalPQ::new(
-            (naive_fixed_us * eff_mbps + naive_bytes * 8) as i64,
-            eff_mbps,
-        )
-        .unwrap_or(RationalPQ::integer(1));
+        let naive_step_latency_us_pq =
+            RationalPQ::new((naive_fixed_us * eff_mbps + naive_bytes * 8) as i64, eff_mbps)
+                .unwrap_or(RationalPQ::integer(1));
 
         // WiCi + Trace Replay + 31/32 Sub-Window Reuse payload:
         // Step 0 sends 128 KiB, subsequent steps send 64B trigger + 1 dirty 4096B window (when training)
         // or 64B trigger only (when decoding)!
-        let per_replay_bytes: u64 = if is_qat_training {
-            64 + (QAT_WINDOW_BYTES as u64)
-        } else {
-            64
-        };
-        let wici_bytes: u64 = (32 * QAT_WINDOW_BYTES as u64)
-            + ((steps.saturating_sub(1)) as u64) * per_replay_bytes;
+        let per_replay_bytes: u64 =
+            if is_qat_training { 64 + (QAT_WINDOW_BYTES as u64) } else { 64 };
+        let wici_bytes: u64 =
+            (32 * QAT_WINDOW_BYTES as u64) + ((steps.saturating_sub(1)) as u64) * per_replay_bytes;
         let wici_fixed_us = local_us + trace_replay_rtts * rtt_us;
         let wici_step_latency_us_pq =
             RationalPQ::new((wici_fixed_us * eff_mbps + wici_bytes * 8) as i64, eff_mbps)
                 .unwrap_or(RationalPQ::integer(1));
 
-        let speedup_ratio_pq = naive_step_latency_us_pq
-            .div(wici_step_latency_us_pq)
-            .unwrap_or(RationalPQ::integer(1));
+        let speedup_ratio_pq =
+            naive_step_latency_us_pq.div(wici_step_latency_us_pq).unwrap_or(RationalPQ::integer(1));
 
         let trace_hash64 = 0x8B15_671B_0062_0432u64 ^ (ops_per_step.rotate_left(13));
         let rtt_saved_count = naive_driver_rtts.saturating_sub(trace_replay_rtts) as u32;
@@ -816,13 +1012,9 @@ impl WiciMemnetSession {
             }
         };
 
-        // Write a human- and machine-auditable receipt to the NVMe vault's `receipts/` folder.
-        let receipt_path = self.vault.root_dir.join("receipts").join(format!(
-            "wici_{}_to_{}_{}.txt",
-            self.client.node_id,
-            self.router.node_id,
-            if is_qat_training { "qat_train" } else { "infer" }
-        ));
+        // Write a human- and machine-auditable receipt to the NVMe vault's `receipts/` folder
+        // using canonical containment and `[A-Za-z0-9_-]` node identifier validation.
+        let mode_label = if is_qat_training { "qat_train" } else { "infer" };
         let receipt_body = format!(
             "router={}\nclient={}\nmode={}\nnaive_rtts={}\nbatched_rtts={}\ntrace_replay_rtts={}\nspeedup_pq={}/{}\nqat_window_reuse_pq={}/{}\nspherepop_witness={}\n",
             self.router.node_id,
@@ -837,7 +1029,11 @@ impl WiciMemnetSession {
             qat_window_reuse_pq.den,
             spherepop_witness.short_hex()
         );
-        let _ = fs::write(receipt_path, receipt_body);
+        self.vault
+            .write_receipt(&self.client.node_id, &self.router.node_id, mode_label, &receipt_body)
+            .map_err(|_| {
+                MemnetError::InvalidVaultPath("failed to write contained vault receipt")
+            })?;
 
         Ok(WiciMoeExecutionReceipt {
             router_node_id: self.router.node_id.clone(),
@@ -942,25 +1138,119 @@ mod tests {
         );
 
         // 1. Run 32 decode steps of DeepSeek-671B MoE inference over WiCi + MEMNET:
-        let infer_receipt = session
-            .execute_deepseek_moe_trace_session(32, false, 1_762_700_000_000)
-            .unwrap();
+        let infer_receipt =
+            session.execute_deepseek_moe_trace_session(32, false, 1_762_700_000_000).unwrap();
         assert!(infer_receipt.trigger_frame.verify());
         assert_eq!(infer_receipt.naive_driver_rtts, 61 * 12 * 32); // 23,424 RTTs!
         assert_eq!(infer_receipt.trace_replay_rtts, 61 + 31); // Only 92 RTTs!
         assert_eq!(infer_receipt.qat_window_reuse_pq, RationalPQ::new(31, 32).unwrap());
         // Speedup must exceed 100x over naive driver forwarding!
-        assert!(infer_receipt.speedup_ratio_pq.num / (infer_receipt.speedup_ratio_pq.den as i64) >= 100);
+        assert!(
+            infer_receipt.speedup_ratio_pq.num / (infer_receipt.speedup_ratio_pq.den as i64) >= 100
+        );
 
         // 2. Run 16 QAT forward+backward training micro-steps over WiCi + MEMNET:
-        let train_receipt = session
-            .execute_deepseek_moe_trace_session(16, true, 1_762_700_005_000)
-            .unwrap();
+        let train_receipt =
+            session.execute_deepseek_moe_trace_session(16, true, 1_762_700_005_000).unwrap();
         assert!(train_receipt.trigger_frame.verify());
         assert_eq!(train_receipt.naive_driver_rtts, 61 * 28 * 16); // 27,328 RTTs!
         assert_eq!(train_receipt.trace_replay_rtts, 122 + 15); // Only 137 RTTs!
-        assert!(train_receipt.speedup_ratio_pq.num / (train_receipt.speedup_ratio_pq.den as i64) >= 90);
+        assert!(
+            train_receipt.speedup_ratio_pq.num / (train_receipt.speedup_ratio_pq.den as i64) >= 90
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_wici_vault_blocks_path_traversal_and_untrusted_unpack_oom() {
+        let nonce =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("memnet_wici_traversal_{nonce}"));
+        let _ = fs::remove_dir_all(&temp_dir);
+        let mut vault = WiciNvmeVault::open(&temp_dir).unwrap();
+
+        // 1. Subdir traversal (`../`, absolute path, unlisted subdir) must all fail
+        assert!(vault.cache_or_reuse_tensor("../outside", b"evil").is_err());
+        assert!(vault.cache_or_reuse_tensor("tensors/../../outside", b"evil").is_err());
+        assert!(vault.cache_or_reuse_tensor("/tmp", b"evil").is_err());
+        assert!(vault.cache_or_reuse_tensor("unlisted-dir", b"evil").is_err());
+        assert!(vault.cache_or_reuse_tensor("", b"evil").is_err());
+
+        // Valid allowlisted subdir succeeds and remains strictly inside canonical root
+        let (_, _, ok_path) = vault.cache_or_reuse_tensor("tensors", b"valid-tensor").unwrap();
+        assert!(ok_path.starts_with(&vault.root_dir));
+
+        // 2. layer_id traversal in sync_qat_subwindows must fail
+        assert!(vault.sync_qat_subwindows("../escape", b"data").is_err());
+        assert!(vault.sync_qat_subwindows("/etc/passwd", b"data").is_err());
+        assert!(vault.sync_qat_subwindows("layer/sub", b"data").is_err());
+        assert!(vault.sync_qat_subwindows("layer name", b"data").is_err());
+        assert!(vault.sync_qat_subwindows("", b"data").is_err());
+
+        // 3. node_id traversal in write_receipt & WiciMemnetSession must fail
+        assert!(vault.write_receipt("../pwn", "router-1", "infer", "body").is_err());
+        assert!(vault.write_receipt("client-1", "/tmp/pwn", "infer", "body").is_err());
+        assert!(vault.write_receipt("client-1", "router-1", "../mode", "body").is_err());
+
+        let client_soul = SoulIdentity::from_constellation_seed(
+            "client-1",
+            [1, 0, 1, 1, 0, -1, 1, 0, 1],
+            432,
+            b"wici-traversal-test-secret-2026-a",
+        )
+        .unwrap();
+        let router_soul = SoulIdentity::from_constellation_seed(
+            "router-1",
+            [1, 1, 1, 0, 1, 0, 1, 1, 1],
+            432,
+            b"wici-traversal-test-secret-2026-b",
+        )
+        .unwrap();
+        let mut bad_client = WiciEdgeClientProfile::galaxy_s24_ultra();
+        bad_client.node_id = "../../etc/cron.d/pwn".to_string();
+        let mut session = WiciMemnetSession::new(
+            client_soul,
+            router_soul,
+            bad_client,
+            WiciGpuRouterProfile::local_rtx4090_tforce(),
+            vault,
+        );
+        assert!(matches!(
+            session.execute_deepseek_moe_trace_session(1, false, 1_762_700_000_000),
+            Err(MemnetError::InvalidVaultPath(_))
+        ));
+
+        // 4. unpack_ternary_base243 must reject untrusted huge len without OOM
+        assert_eq!(
+            WiciNvmeVault::unpack_ternary_base243(&[0u8], usize::MAX),
+            Err(MemnetError::TruncatedPacket)
+        );
+        assert_eq!(
+            WiciNvmeVault::unpack_ternary_base243(&[0u8, 1u8], 11),
+            Err(MemnetError::TruncatedPacket)
+        );
+        assert_eq!(
+            WiciNvmeVault::unpack_ternary_base243(&[243u8], 5),
+            Err(MemnetError::InvalidTritCrest)
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_rational_pq_i64_min_never_wraps_or_flips_sign() {
+        // Previously `gcd(i64::MIN.unsigned_abs(), 1 << 63) as i64` wrapped to i64::MIN
+        // and flipped `-1/1` into `+1/1`!
+        assert_eq!(RationalPQ::new(i64::MIN, 1u64 << 63), Some(RationalPQ { num: -1, den: 1 }));
+        assert_eq!(RationalPQ::new(i64::MIN, 2), Some(RationalPQ { num: -(1i64 << 62), den: 1 }));
+        assert_eq!(RationalPQ::new(i64::MIN, 0), None);
+        assert_eq!(RationalPQ::integer(i64::MIN).checked_neg(), None);
+        assert_eq!(RationalPQ::integer(i64::MIN).div(RationalPQ::integer(-1)), None);
+        assert_eq!(
+            RationalPQ::integer(i64::MIN).div(RationalPQ::integer(-2)),
+            Some(RationalPQ { num: 1i64 << 62, den: 1 })
+        );
+        assert_eq!(RationalPQ::integer(i64::MIN).add(RationalPQ::integer(-1)), None);
     }
 }

@@ -14,12 +14,15 @@ use memnet::{
 };
 
 fn main() {
-    // 1. Derive a Sovereign SoulIdentity with a 9-trit balanced ternary crest at 432 Hz
+    // 1. Derive a Sovereign SoulIdentity using env/keyfile secret or fresh OS-entropy ephemeral key
+    let demo_secret = SoulIdentity::load_cluster_secret_from_env_or_file().unwrap_or_else(|_| {
+        SoulIdentity::generate_ephemeral_secret().expect("OS entropy available").to_vec()
+    });
     let soul = SoulIdentity::from_constellation_seed(
         "galaxy-s24-ultra",
         [1, 1, 1, 1, -1, 1, 0, 1, 1],
         432,
-        b"8b-is-carrier-wave-of-love-seed-v1",
+        &demo_secret,
     )
     .expect("valid SoulIdentity");
 

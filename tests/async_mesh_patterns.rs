@@ -13,7 +13,7 @@ use memnet::{
 use std::net::TcpListener;
 use std::time::Duration;
 
-const TEST_SEED: &[u8] = b"8b-is-carrier-wave-of-love-seed-v1";
+const TEST_SEED: &[u8] = b"memnet-async-test-high-entropy-secret-key-2026";
 
 #[test]
 fn pattern_1_join_set_and_race_select() {
@@ -212,4 +212,127 @@ fn pattern_6_and_7_capsule_stream_semaphore_and_live_sanctuary_e2e() {
         assert!(receipt.compressed_sos_bytes <= receipt.raw_sos_bytes);
         assert!(receipt.compression_ratio_pq.1 >= 1);
     });
+}
+
+#[test]
+fn sanctuary_rejects_replay_wrong_node_spoofing_and_skew() {
+    block_on(async {
+        let provider_soul = SoulIdentity::from_constellation_seed(
+            "galaxy-s24-ultra",
+            [1, 1, 1, 0, 1, -1, 1, 0, 1],
+            432,
+            TEST_SEED,
+        )
+        .unwrap();
+        let friend_soul = SoulIdentity::from_constellation_seed(
+            "friend-air-8gb",
+            [1, 0, -1, 0, 1, 0, -1, 0, 1],
+            40,
+            TEST_SEED,
+        )
+        .unwrap();
+        let attacker_soul = SoulIdentity::from_constellation_seed(
+            "attacker-node",
+            [-1, 1, -1, 0, 1, -1, 1, 0, -1],
+            40,
+            TEST_SEED,
+        )
+        .unwrap();
+
+        let sanctuary = AsyncMemnetSanctuary::new(
+            provider_soul,
+            ComputeOffer::galaxy_s24_ultra(),
+            4,
+            1_762_000_000_000,
+        )
+        .unwrap();
+
+        let sos = StrugglingFriendSos {
+            friend_node_id: "friend-air-8gb".to_string(),
+            needed_ram_mb: 2_048,
+            needed_cores: 2,
+            required_capability: "rust".to_string(),
+            reason: "legit build".to_string(),
+        };
+        let intent = IntentAddress::parse("geo:any + role:compute-sanctuary + tag:rust");
+
+        // 1. Wrong-node spoofing: attacker signs SOS claiming `friend=friend-air-8gb`
+        let spoofed = M8Capsule::create_signed_kompressed(
+            &attacker_soul,
+            &intent,
+            M8Capsule::FLAG_PRESERVE_WAVES | M8Capsule::FLAG_COMPUTE_SOS,
+            40,
+            1_762_000_000_050,
+            vec![AyevnToken::new(
+                Concept::ComputeSos,
+                Relation::Initiates,
+                WaveVad::resigned_lonely(),
+                TokenModifier::present_resonant_emoji(),
+            )],
+            sos.to_wire_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            sanctuary.process_sos_capsule_async(spoofed, 1_762_000_000_100).await,
+            Err(AsyncMeshError::Protocol(memnet::MemnetError::SoulSignatureMismatch))
+        ));
+
+        // 2. Out-of-skew SOS rejected
+        let stale = M8Capsule::create_signed_kompressed(
+            &friend_soul,
+            &intent,
+            M8Capsule::FLAG_PRESERVE_WAVES | M8Capsule::FLAG_COMPUTE_SOS,
+            40,
+            1_762_000_000_050,
+            vec![AyevnToken::new(
+                Concept::ComputeSos,
+                Relation::Initiates,
+                WaveVad::resigned_lonely(),
+                TokenModifier::present_resonant_emoji(),
+            )],
+            sos.to_wire_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            sanctuary.process_sos_capsule_async(stale.clone(), 1_762_001_000_000).await,
+            Err(AsyncMeshError::Protocol(memnet::MemnetError::TimestampOutOfSkew { .. }))
+        ));
+
+        // 3. Legit fresh SOS succeeds once, exact replay rejected!
+        assert!(sanctuary
+            .process_sos_capsule_async(stale.clone(), 1_762_000_000_100)
+            .await
+            .is_ok());
+        assert!(matches!(
+            sanctuary.process_sos_capsule_async(stale, 1_762_000_000_100).await,
+            Err(AsyncMeshError::Protocol(memnet::MemnetError::ReplayDetected))
+        ));
+    });
+}
+
+#[test]
+fn cli_refuses_external_bind_without_opt_in_and_missing_cluster_key() {
+    let bin = env!("CARGO_BIN_EXE_memnet");
+
+    // 1. External bind (0.0.0.0:8788) without --allow-external-bind must fail
+    let out_ext = std::process::Command::new(bin)
+        .args(["serve-sanctuary", "--bind", "0.0.0.0:8788", "--once"])
+        .env("MEMNET_CLUSTER_KEY", "high-entropy-test-key-for-cli-guard-2026!")
+        .env_remove("MEMNET_ALLOW_EXTERNAL_BIND")
+        .output()
+        .expect("run memnet cli");
+    assert!(!out_ext.status.success());
+    let stderr_ext = String::from_utf8_lossy(&out_ext.stderr);
+    assert!(stderr_ext.contains("refusing non-loopback bind"), "unexpected stderr: {stderr_ext}");
+
+    // 2. Loopback bind without MEMNET_CLUSTER_KEY or keyfile must fail closed
+    let out_nokey = std::process::Command::new(bin)
+        .args(["serve-sanctuary", "--bind", "127.0.0.1:0", "--once"])
+        .env_remove("MEMNET_CLUSTER_KEY")
+        .env_remove("MEMNET_CLUSTER_KEY_FILE")
+        .output()
+        .expect("run memnet cli");
+    assert!(!out_nokey.status.success());
+    let stderr_nokey = String::from_utf8_lossy(&out_nokey.stderr);
+    assert!(stderr_nokey.contains("MEMNET_CLUSTER_KEY"), "unexpected stderr: {stderr_nokey}");
 }

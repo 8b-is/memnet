@@ -140,11 +140,12 @@ fn main() {
         black_box(decode_kompress_super_ultra(black_box(&encoded_0o0)).unwrap());
     });
 
+    let bench_secret = SoulIdentity::generate_ephemeral_secret().expect("OS entropy available");
     let soul = SoulIdentity::from_constellation_seed(
         "galaxy-s24-ultra",
         [1, 1, 1, 1, -1, 1, 0, 1, 1],
         432,
-        b"8b-is-carrier-wave-of-love-seed-v1",
+        &bench_secret,
     )
     .unwrap();
     let intent = IntentAddress::parse("geo:mobile-edge + role:compute-sanctuary + tag:0o0-ssu");
