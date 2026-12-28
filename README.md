@@ -1,6 +1,45 @@
-> **8b Library:** [Browse the curated documents](library/README.md) or [download the offline site](https://github.com/8b-is/8b-public-documents/releases/tag/library-2026-09-09). The tested Reader, Explorer, and Guardian playground are ready; [web hosting](https://8b-is.github.io/8b-public-documents/) is pending the organization’s GitHub Actions allowance. See [the site guide](site/README.md) for builds and [the catalog](library/catalog.json) for editions.
+> **Canonical Repo:** [`https://git.8s.is/8b-is/memnet`](https://git.8s.is/8b-is/memnet) (mirrored to GitHub) · **Verified Leaf Kernels:** [`https://g8t.is`](https://g8t.is) ([`g8t.lock.toml`](g8t.lock.toml))
+> **8b Library:** [Browse the curated documents](library/README.md) or [download the offline site](https://github.com/8b-is/8b-public-documents/releases/tag/library-2026-09-09). See [the site guide](site/README.md) for builds and [the catalog](library/catalog.json) for editions.
 
 # MEMNET
+
+**Sovereign Neighbor-to-Neighbor Mesh & Contextual Wave Protocol.**
+
+If a global router virus or ISP blackout hits tomorrow, MemNet keeps neighboring devices connected over **any available physical link** — Ethernet L2, Wi-Fi Action, ESP-NOW, LoRa, BLE, USB/Serial, acoustic chirps, or optical light — sharing compute and storage with peers who contribute back, caching BLAKE3-addressed data with read-renewing TTLs, and protecting payloads with **Circle-aware flipping encryption**.
+
+## Workspace Layout & Verification Status
+
+| Component | Path | Status | Guarantees |
+| --- | --- | --- | --- |
+| **MemNet Core** (`memnet-core`) | [`crates/memnet-core`](crates/memnet-core) | `[VERIFIED]` | `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`, zero deps; Circle Flip v2, Reciprocity Priority + 1% Emergency Lifeline, Read-Renewing BLAKE3 Cache, `MemNetLink` multi-medium failover |
+| **g8t.is Crown Pins** | [`g8t.lock.toml`](g8t.lock.toml) | `[VERIFIED]` | Pins `splitmix64`, `clamp_i64`, `ospop_dolma_bloom_probe_mask_u64`, `ilog2_1p_q4` (`advisory_only = true`, `authorizes_device_install = false`) |
+| **MemNet Wave / SoulSig Crate** (`memnet`) | [`src/`](src/) | `[VERIFIED]` | 32-bit Ayevn Wave Tokens, MTU-aware coalescing, fail-closed `SoulIdentity` |
+| **Node.js & Python SDKs** | [`sdk/js`](sdk/js), [`sdk/python`](sdk/python) | `[VERIFIED]` | Byte-for-byte Rust interop; fail-closed rejection of missing, short, low-entropy, or legacy public cluster seeds |
+| **Architecture & Roadmap** | [`docs/MEMNET_CORE_ARCHITECTURE.md`](docs/MEMNET_CORE_ARCHITECTURE.md) | `[VERIFIED]` | Full wire contract, router-virus survival diagram, and AyeOS / Linux / Windows / macOS / ESP32 / Arduino roadmap |
+| **OS Drivers & Hardware Modems** (`memnetd`, ESP32, Arduino, Acoustic/Optical) | Roadmap | `[PROPOSED]` | Built on `memnet_core::transport::MemNetLink`; `memnet-core` bare-metal targets (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, `riscv32imafc-unknown-none-elf`) compile clean today |
+
+### Quick Verification
+
+```bash
+# Run full workspace test suite (memnet-core + memnet + Node/Python cross-language interop)
+cargo test --workspace
+
+# Strict zero-float & zero-warning lint on memnet-core
+cargo clippy -p memnet-core --all-targets -- -D warnings
+
+# Bare-metal #![no_std] checks (AyeOS x86_64, ARM64, and ESP32 RISC-V)
+cargo check -p memnet-core --target x86_64-unknown-none
+cargo check -p memnet-core --target aarch64-unknown-none-softfloat
+cargo check -p memnet-core --target riscv32imafc-unknown-none-elf
+
+# Run standalone Node.js and Python SDK suites
+node --test sdk/js/memnet.test.mjs
+PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python
+```
+
+---
+
+## Research Monographs & Companion Archive
 
 [Cinematic Reconstruction](cinematic-reconstruction.pdf)
 

@@ -12,7 +12,8 @@ import struct
 from dataclasses import dataclass
 from typing import List, Tuple
 
-CLUSTER_SEED_DEFAULT = b"8b-is-carrier-wave-of-love-seed-v1"
+LEGACY_PUBLIC_CLUSTER_SEED = b"8b-is-carrier-wave-of-love-seed-v1"
+MIN_CLUSTER_SEED_BYTES = 16
 M8_MAGIC = b"M8!\x01"
 MNET_MAGIC = b"MNET"
 
@@ -91,17 +92,27 @@ def scan_payload_vigilance(payload: bytes) -> None:
             raise ValueError(f"SecurityVigilanceAlert: {pat}")
 
 
+def validate_cluster_seed(cluster_seed: bytes) -> None:
+    if not isinstance(cluster_seed, (bytes, bytearray)) or len(cluster_seed) < MIN_CLUSTER_SEED_BYTES:
+        raise ValueError("WeakOrPublicClusterSeed: cluster_seed must be >= 16 bytes")
+    if hmac.compare_digest(bytes(cluster_seed), LEGACY_PUBLIC_CLUSTER_SEED):
+        raise ValueError("WeakOrPublicClusterSeed: legacy public cluster seed is unconditionally rejected")
+    if len(set(cluster_seed)) < 4:
+        raise ValueError("WeakOrPublicClusterSeed: insufficient seed entropy")
+
+
 @dataclass
 class SoulIdentity:
     node_id: str
     trit_crest: List[int]
-    base_frequency_hz: int = 432
-    cluster_seed: bytes = CLUSTER_SEED_DEFAULT
+    base_frequency_hz: int
+    cluster_seed: bytes
 
     def __post_init__(self) -> None:
         self.crest_packed = pack_trit_crest(self.trit_crest)
         if self.base_frequency_hz <= 0:
             raise ValueError("ZeroHarmonicFrequency")
+        validate_cluster_seed(self.cluster_seed)
         self.secret_key = hmac.new(
             self.cluster_seed, b"MEMNET-SOUL-KEY-V1", hashlib.sha256
         ).digest()

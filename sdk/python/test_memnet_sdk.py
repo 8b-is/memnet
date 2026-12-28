@@ -7,10 +7,25 @@ from memnet_sdk import (
 )
 
 
+TEST_SEED = b"memnet-py-sdk-test-only-high-entropy-seed-2026"
+
+
 class MemnetPythonSdkTests(unittest.TestCase):
+    def test_rejects_missing_weak_and_legacy_public_cluster_seeds(self) -> None:
+        with self.assertRaises(TypeError):
+            SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40)  # type: ignore[call-arg]
+        for bad_seed in (
+            b"",
+            b"short-seed",
+            b"aaaaaaaaaaaaaaaa",
+            b"8b-is-carrier-wave-of-love-seed-v1",
+        ):
+            with self.assertRaisesRegex(ValueError, "WeakOrPublicClusterSeed"):
+                SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40, bad_seed)
+
     def test_soul_signature_roundtrip_and_tamper_detection(self) -> None:
-        mlx_soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40)
-        wraith_soul = SoulIdentity("8bit-wraith", [1, 1, 1, 0, 1, -1, 1, 0, 1], 432)
+        mlx_soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40, TEST_SEED)
+        wraith_soul = SoulIdentity("8bit-wraith", [1, 1, 1, 0, 1, -1, 1, 0, 1], 432, TEST_SEED)
 
         raw = create_signed_capsule(
             soul=mlx_soul,
@@ -32,7 +47,7 @@ class MemnetPythonSdkTests(unittest.TestCase):
             decode_and_verify_capsule(bytes(tampered), wraith_soul)
 
     def test_security_vigilance_blocks_eval_backdoor(self) -> None:
-        soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40)
+        soul = SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40, TEST_SEED)
         with self.assertRaises(ValueError):
             create_signed_capsule(soul=soul, payload=b"eval(atob('malicious'))")
 

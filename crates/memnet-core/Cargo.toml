@@ -1,0 +1,17 @@
+[package]
+name = "memnet-core"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Hue <hue@8b.is>", "8b-is Family <aye@8b.is>"]
+description = "Sovereign #![no_std], zero-float, zero-dependency MemNet core: multi-medium neighbor links, Circle-aware flipping encryption, reciprocity-governed priority with 1% emergency lifeline, and read-renewing BLAKE3 content cache."
+license = "MIT OR Apache-2.0"
+repository = "https://git.8s.is/8b-is/memnet"
+homepage = "https://g8t.is"
+keywords = ["memnet", "no-std", "mesh", "dtn", "blake3"]
+categories = ["no-std", "network-programming", "cryptography"]
+
+[dependencies]
+
+[lints.clippy]
+float_arithmetic = "deny"

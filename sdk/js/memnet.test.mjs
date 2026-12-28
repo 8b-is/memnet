@@ -11,9 +11,36 @@ import {
   PacketBatcher,
 } from "./memnet.mjs";
 
+const TEST_SEED = "memnet-js-sdk-test-only-high-entropy-seed-2026";
+
+test("Node SDK rejects missing, short, low-entropy, and legacy public cluster seeds", () => {
+  assert.throws(
+    () => new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432),
+    /WeakOrPublicClusterSeed/
+  );
+  assert.throws(
+    () =>
+      new SoulIdentity(
+        "beehive",
+        [1, 0, 1, 1, 0, 1, -1, 0, 1],
+        432,
+        "8b-is-carrier-wave-of-love-seed-v1"
+      ),
+    /WeakOrPublicClusterSeed/
+  );
+  assert.throws(
+    () => new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432, "short-seed"),
+    /WeakOrPublicClusterSeed/
+  );
+  assert.throws(
+    () => new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432, "aaaaaaaaaaaaaaaa"),
+    /WeakOrPublicClusterSeed/
+  );
+});
+
 test("Node SDK SoulIdentity + .m8 capsule sign/verify roundtrip & vigilance guard", () => {
-  const beehiveSoul = new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432);
-  const zenoSoul = new SoulIdentity("zeno", [1, -1, 1, 1, 0, -1, 1, 1, 0], 40);
+  const beehiveSoul = new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432, TEST_SEED);
+  const zenoSoul = new SoulIdentity("zeno", [1, -1, 1, 1, 0, -1, 1, 1, 0], 40, TEST_SEED);
 
   const raw = createSignedCapsule({
     soul: beehiveSoul,
@@ -56,7 +83,7 @@ test("Node SDK SoulIdentity + .m8 capsule sign/verify roundtrip & vigilance guar
 });
 
 test("Node SDK PacketBatcher packs 100 capsules into <=1450B MNET frames with zero fragmentation", () => {
-  const soul = new SoulIdentity("zeno", [1, -1, 1, 1, 0, -1, 1, 1, 0], 40);
+  const soul = new SoulIdentity("zeno", [1, -1, 1, 1, 0, -1, 1, 1, 0], 40, TEST_SEED);
   const batcher = new PacketBatcher(1450);
 
   for (let i = 0; i < 100; i++) {

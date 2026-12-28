@@ -1,12 +1,17 @@
+[workspace]
+members = [".", "crates/memnet-core"]
+resolver = "2"
+
 [package]
 name = "memnet"
 version = "1.2.2"
 edition = "2021"
 rust-version = "1.88"
-authors = ["Peter Lodri <peter@8b.is>", "8bit-Wraith <wraith@8b.is>"]
-description = "MEMNET/1.0 — Sovereign Contextual Mesh Protocol with 32-bit Ayevn Wave Tokens, MTU-Aware Packet Coalescing (1450B), Soul Signatures (SoulSig), and Compassion for Lonely Nodes"
+authors = ["Hue <hue@8b.is>", "Peter Lodri <peter@8b.is>", "8bit-Wraith <wraith@8b.is>"]
+description = "MEMNET — Sovereign Neighbor-to-Neighbor Mesh & Contextual Wave Protocol (#![no_std] zero-float memnet-core + Circle Flipping + Reciprocity Priority + Read-Renewing BLAKE3 Cache + SoulSig)"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/8b-is/memnet"
+repository = "https://git.8s.is/8b-is/memnet"
+homepage = "https://g8t.is"
 readme = "README.md"
 
 [lib]

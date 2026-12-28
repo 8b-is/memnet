@@ -113,3 +113,55 @@ sys.stdout.write(out.hex())
     assert_eq!(crest, [1, 0, -1, 1, 0, -1, 1, 0, 1]);
     assert_eq!(final_cap.payload, b"python-verified-and-returned-to-rust");
 }
+
+#[test]
+fn node_and_python_sdks_fail_closed_on_legacy_public_seed() {
+    let legacy = "8b-is-carrier-wave-of-love-seed-v1";
+
+    let node_check = Command::new("node")
+        .arg("-e")
+        .arg(format!(
+            r#"
+            import {{ SoulIdentity }} from "./sdk/js/memnet.mjs";
+            for (const bad of [undefined, "", "{legacy}"]) {{
+                let rejected = false;
+                try {{
+                    new SoulIdentity("beehive", [1, 0, 1, 1, 0, 1, -1, 0, 1], 432, bad);
+                }} catch (e) {{
+                    if (String(e.message).includes("WeakOrPublicClusterSeed")) rejected = true;
+                }}
+                if (!rejected) process.exit(1);
+            }}
+            "#
+        ))
+        .output()
+        .expect("node execution");
+    assert!(
+        node_check.status.success(),
+        "node SDK failed to reject legacy/missing seed: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+
+    let py_check = Command::new("python3")
+        .env("PYTHONPATH", "sdk/python")
+        .arg("-c")
+        .arg(format!(
+            r#"
+from memnet_sdk import SoulIdentity
+for bad in (b"", b"{legacy}"):
+    try:
+        SoulIdentity("mlx-quant", [1, 0, -1, 1, 0, -1, 1, 0, 1], 40, bad)
+    except ValueError as exc:
+        assert "WeakOrPublicClusterSeed" in str(exc)
+    else:
+        raise SystemExit(1)
+"#
+        ))
+        .output()
+        .expect("python3 execution");
+    assert!(
+        py_check.status.success(),
+        "python SDK failed to reject legacy/empty seed: {}",
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+}

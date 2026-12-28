@@ -1,0 +1,79 @@
+# g8t.is pinned pure-Rust zero-float integer capsules for MemNet (`8b-is/memnet`)
+#
+# Governance boundary (per https://g8t.is/mcp and FAMILY_CONTEXT.md):
+# - Every leaderboard win and nomination is strictly advisory_only = true
+#   and authorizes_device_install = false.
+# - Mechanical verification replaces manual diff review; humans hold
+#   deployment and freeze keys.
+# - Every pinned capsule preserves a portable #![no_std] zero-float fallback
+#   oracle verified locally by unit and integration tests.
+
+[governance]
+registry = "https://g8t.is/mcp"
+canonical_repo = "https://git.8s.is/8b-is/memnet"
+advisory_only = true
+authorizes_device_install = false
+zero_float_enforced = true
+
+[[capsule]]
+name = "splitmix64"
+id = "ba8b4fd5d497648ef48e1c303b5e1ac1"
+domain = "ayecast-x86_64"
+signature = "(u64)->u64"
+evidence_level = "sample_and_boundary80"
+is_crown = true
+boundary_digest_blake3 = "e7ca2abe29d8de8610035d53e3721469496b919c2c6cce959b8793c92ee53594"
+output_digest_blake3 = "602d684c8b036b6a6da5585df86d1599"
+integrated_in = "crates/memnet-core/src/subway.rs"
+fallback_oracle = "portable #![no_std] const fn SplitMix64 mixer verified in subway and subway_dns unit tests"
+
+[[capsule]]
+name = "clamp_i64"
+id = "df236abba949ddd4b1863f1415fe682c"
+domain = "smart-tree"
+signature = "(i64,i64,i64)->i64"
+evidence_level = "sample_and_boundary80"
+is_crown = true
+boundary_digest_blake3 = "be0e3fdff056d6e1383cdcfefb1cb0cd0b15678159b4f9a527f15d761645c133"
+output_digest_blake3 = "c90b338be5e419b9ab2de116f86bb073"
+integrated_in = "crates/memnet-core/src/reciprocity.rs"
+fallback_oracle = "portable #![no_std] const fn integer clamp verified in memnet_phase1_reciprocity tests"
+
+[[capsule]]
+name = "ospop_dolma_bloom_probe_mask_u64"
+id = "9f7647738fd0c71d65febc4fc7227fe2"
+domain = "phx"
+signature = "(u64,u64)->u64"
+evidence_level = "sample_and_boundary80"
+is_crown = true
+boundary_digest_blake3 = "3099feecbb85919111864ce0ffd41c54c2fd7e39b52f46e518b2b4eaba1f7da4"
+output_digest_blake3 = "ab83e1ac20fc105d03cf8935e502d1a9"
+integrated_in = "crates/memnet-core/src/memnet_cache.rs"
+fallback_oracle = "portable #![no_std] 4-bit 64-bit Bloom probe mask verified in memnet_phase1_cache tests"
+
+[[capsule]]
+name = "ilog2_1p_q4"
+id = "539985bf48ce0e5110f9f306d45aef8c"
+domain = "ayecast-x86_64"
+signature = "(u64)->u8"
+evidence_level = "sample_and_boundary80"
+is_crown = true
+boundary_digest_blake3 = "46c9c4f0b4631eb62cb7bd0f27f97a3a5315f70a6f5b0ce789a47f2e1676d33b"
+output_digest_blake3 = "7726ce57c2431f3717d392b13074dea7"
+integrated_in = "crates/memnet-core/src/transport.rs"
+fallback_oracle = "portable #![no_std] const fn Q4 log2(1+v) used in LinkMetrics::score_q16 and verified in transport_trait tests"
+
+# Open g8t.is leaf capsule candidates harvested from MemNet Core (ready to
+# challenge/publish to https://g8t.is once id1.is Bearer auth is configured):
+#
+#   1. memnet_reciprocity_eviction_rank: (i64,u64,u32)->u64
+#      Deterministic cache eviction rank combining reciprocity balance, age_ms,
+#      and read_hits without floats.
+#   2. memnet_sliding_ttl_renew: (u64,u64,u64,u64)->u64
+#      Bounded read-renewing TTL clamp: min(now_ms + base_ttl_ms, created_ms + max_ttl_ms).
+#   3. memnet_station_tag_from_mac: (u64)->u8
+#      Deterministic non-zero 1..=254 neighbor station tag derivation from 48-bit MAC.
+#   4. cobs_frame_encode_len: (&[u8])->u32
+#      Consistent Overhead Byte Stuffing exact encoded length / framing for USB/Serial/UART links.
+#   5. lora_time_on_air_us: (u32,u8,u8,u8)->u32
+#      Pure-integer Semtech SX126x/SX127x LoRa airtime estimator in microseconds for duty-cycle budgeting.

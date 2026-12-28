@@ -150,17 +150,44 @@ export function scanPayloadVigilance(payloadBuf) {
   }
 }
 
+const LEGACY_PUBLIC_CLUSTER_SEED = Buffer.from("8b-is-carrier-wave-of-love-seed-v1", "utf8");
+const MIN_CLUSTER_SEED_BYTES = 16;
+
+export function validateClusterSeed(clusterSeed) {
+  if (clusterSeed === undefined || clusterSeed === null) {
+    throw new Error("WeakOrPublicClusterSeed: explicit cluster seed required");
+  }
+  const seedBuf = Buffer.isBuffer(clusterSeed)
+    ? clusterSeed
+    : Buffer.from(String(clusterSeed), "utf8");
+  if (seedBuf.length < MIN_CLUSTER_SEED_BYTES) {
+    throw new Error("WeakOrPublicClusterSeed: cluster seed must be at least 16 bytes");
+  }
+  if (
+    seedBuf.length === LEGACY_PUBLIC_CLUSTER_SEED.length &&
+    crypto.timingSafeEqual(seedBuf, LEGACY_PUBLIC_CLUSTER_SEED)
+  ) {
+    throw new Error("WeakOrPublicClusterSeed: legacy public cluster seed is unconditionally rejected");
+  }
+  const distinct = new Set(seedBuf);
+  if (distinct.size < 4) {
+    throw new Error("WeakOrPublicClusterSeed: insufficient seed entropy");
+  }
+  return seedBuf;
+}
+
 export class SoulIdentity {
-  constructor(nodeId, tritCrest, baseFrequencyHz = 432, clusterSeed = "8b-is-carrier-wave-of-love-seed-v1") {
+  constructor(nodeId, tritCrest, baseFrequencyHz = 432, clusterSeed = undefined) {
     this.nodeId = nodeId;
     this.tritCrest = tritCrest;
     this.crestPacked = packTritCrest(tritCrest);
     if (!baseFrequencyHz || baseFrequencyHz <= 0) {
       throw new Error("ZeroHarmonicFrequency");
     }
+    const seedBuf = validateClusterSeed(clusterSeed);
     this.baseFrequencyHz = baseFrequencyHz;
     this.secretKey = crypto
-      .createHmac("sha256", Buffer.from(clusterSeed))
+      .createHmac("sha256", seedBuf)
       .update("MEMNET-SOUL-KEY-V1")
       .digest();
     this.nodeFp = crypto.createHash("sha256").update(nodeId).digest().subarray(0, 4);
