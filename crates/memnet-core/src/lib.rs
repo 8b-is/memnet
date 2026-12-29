@@ -46,12 +46,16 @@ pub mod crowns;
 pub mod flip_router;
 pub mod g8t_candidates;
 #[cfg(feature = "alloc")]
+pub mod lora_compact;
+#[cfg(feature = "alloc")]
 pub mod memnet_cache;
 #[cfg(feature = "alloc")]
 pub mod reciprocity;
+pub mod reed_solomon;
 pub mod replay;
 #[cfg(feature = "alloc")]
 pub mod resource_exchange;
+pub mod rf_regulator;
 #[cfg(feature = "alloc")]
 pub mod subway;
 #[cfg(feature = "alloc")]

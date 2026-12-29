@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 
 use crate::blake3_xof::{self, ct_eq, KEY_LEN};
 use crate::replay::ReplayWindow64;
+use crate::x25519_pure::{x25519_diffie_hellman, x25519_public_key};
 
 pub use crate::subway_dns::{
     build_upstream_dns_query, decode_gateway_dns_resp, encode_gateway_dns_req,
@@ -388,6 +389,12 @@ pub enum SubwayError {
     MalformedCabin,
 }
 
+/// Wire discriminator for authenticated 64-byte per-boot ephemeral X25519 Subway rekey frames.
+pub const REKEY_MAGIC: [u8; 2] = [0x8B, 0xE1];
+/// Fixed wire size of a per-boot ephemeral X25519 rekey frame (`64 B`).
+pub const SUBWAY_REKEY_BYTES: usize = 64;
+const REKEY_FLAG_RESPONSE: u8 = 0x01;
+
 /// One Dunbar neighbor bound to a 1-byte local station slot (`1..=254`).
 #[derive(Clone, Debug)]
 pub struct SubwayPeer {
@@ -405,6 +412,8 @@ pub struct SubwayPeer {
     pub tx_seq: u64,
     pub rx_replay: ReplayWindow64,
     pub link_key: [u8; KEY_LEN],
+    pub remote_boot_nonce: [u8; 8],
+    pub ephemeral_session_active: bool,
 }
 
 /// Summary returned after authenticating, decrypting, and processing one incoming 128-byte car.
@@ -451,22 +460,85 @@ pub struct SubwayStation {
     pub caps: u8,
     pub local_reach_bloom: u64,
     pub default_link_key: [u8; KEY_LEN],
+    boot_x25519_sk: [u8; KEY_LEN],
+    boot_x25519_pub: [u8; KEY_LEN],
+    boot_nonce: [u8; 8],
     peers: Vec<SubwayPeer>,
     boarding: Vec<QueuedBoarding>,
     inbox: Vec<DeliveredPassenger>,
     pub stats: SubwayStats,
 }
 
+fn derive_boot_material(boot_seed: &[u8; 32], station_tag: u8) -> ([u8; 32], [u8; 32], [u8; 8]) {
+    let mut mat = [0u8; 33];
+    mat[..32].copy_from_slice(boot_seed);
+    mat[32] = station_tag;
+    let sk = blake3_xof::derive_key("ayeos-subway-boot-x25519-sk-v2", &mat);
+    let pk = x25519_public_key(&sk);
+    let nonce_full = blake3_xof::derive_key("ayeos-subway-boot-nonce-v2", &mat);
+    let mut nonce = [0u8; 8];
+    nonce.copy_from_slice(&nonce_full[..8]);
+    if nonce == [0u8; 8] {
+        nonce[0] = 1;
+    }
+    (sk, pk, nonce)
+}
+
+fn derive_ephemeral_session_key(
+    cluster_key: &[u8; KEY_LEN],
+    x25519_shared: &[u8; 32],
+    station_a: u8,
+    nonce_a: [u8; 8],
+    station_b: u8,
+    nonce_b: [u8; 8],
+) -> [u8; KEY_LEN] {
+    let (s_lo, n_lo, s_hi, n_hi) = if (station_a, nonce_a) <= (station_b, nonce_b) {
+        (station_a, nonce_a, station_b, nonce_b)
+    } else {
+        (station_b, nonce_b, station_a, nonce_a)
+    };
+    let mut mat = [0u8; KEY_LEN + 32 + 18];
+    mat[0..32].copy_from_slice(cluster_key);
+    mat[32..64].copy_from_slice(x25519_shared);
+    mat[64] = s_lo;
+    mat[65..73].copy_from_slice(&n_lo);
+    mat[73] = s_hi;
+    mat[74..82].copy_from_slice(&n_hi);
+    blake3_xof::derive_key("ayeos-subway-ephemeral-session-v2", &mat)
+}
+
 impl SubwayStation {
     /// Create a new station with a 1-byte handle (`1..=254`), capability bits, and 256-bit link key.
+    ///
+    /// Hardware nodes should call [`Self::new_with_boot_seed`] or [`Self::set_boot_entropy`] with
+    /// fresh hardware entropy on every boot so ephemeral X25519 rekeying rotates session keys
+    /// across reboots.
     #[must_use]
     pub fn new(station_tag: u8, caps: u8, default_link_key: [u8; KEY_LEN]) -> Self {
+        let mut fallback_seed = default_link_key;
+        fallback_seed[0] ^= station_tag;
+        Self::new_with_boot_seed(station_tag, caps, default_link_key, fallback_seed)
+    }
+
+    /// Create a new station initialized with fresh per-boot hardware entropy (`boot_seed`)
+    /// for ephemeral X25519 link-key rotation across reboots.
+    #[must_use]
+    pub fn new_with_boot_seed(
+        station_tag: u8,
+        caps: u8,
+        default_link_key: [u8; KEY_LEN],
+        boot_seed: [u8; 32],
+    ) -> Self {
         let tag = if station_tag == 0 || station_tag == 0xFF { 1 } else { station_tag };
+        let (boot_x25519_sk, boot_x25519_pub, boot_nonce) = derive_boot_material(&boot_seed, tag);
         let mut st = Self {
             station_tag: tag,
             caps: caps & 0x0F,
             local_reach_bloom: 0,
             default_link_key,
+            boot_x25519_sk,
+            boot_x25519_pub,
+            boot_nonce,
             peers: Vec::new(),
             boarding: Vec::new(),
             inbox: Vec::new(),
@@ -474,6 +546,122 @@ impl SubwayStation {
         };
         st.advertise_tag(u16::from(tag));
         st
+    }
+
+    /// Re-seed per-boot ephemeral X25519 keypair and boot nonce from fresh hardware entropy.
+    pub fn set_boot_entropy(&mut self, boot_seed: [u8; 32]) {
+        let (sk, pk, nonce) = derive_boot_material(&boot_seed, self.station_tag);
+        self.boot_x25519_sk = sk;
+        self.boot_x25519_pub = pk;
+        self.boot_nonce = nonce;
+    }
+
+    fn build_rekey_frame(
+        &self,
+        is_response: bool,
+        peer_echo_lo: [u8; 4],
+    ) -> [u8; SUBWAY_REKEY_BYTES] {
+        let mut wire = [0u8; SUBWAY_REKEY_BYTES];
+        wire[0..2].copy_from_slice(&REKEY_MAGIC);
+        wire[2] = self.station_tag;
+        wire[3] = if is_response { REKEY_FLAG_RESPONSE } else { 0 };
+        wire[4..12].copy_from_slice(&self.boot_nonce);
+        wire[12..16].copy_from_slice(&peer_echo_lo);
+        wire[16..48].copy_from_slice(&self.boot_x25519_pub);
+        let mac_key = blake3_xof::derive_key("ayeos-subway-rekey-mac-v2", &self.default_link_key);
+        let tag = blake3_xof::keyed_hash(&mac_key, &wire[0..48]);
+        wire[48..64].copy_from_slice(&tag[..16]);
+        wire
+    }
+
+    /// Emit an authenticated 64-byte per-boot ephemeral X25519 rekey Init frame.
+    #[must_use]
+    pub fn emit_boot_rekey_init(&self) -> [u8; SUBWAY_REKEY_BYTES] {
+        self.build_rekey_frame(false, [0u8; 4])
+    }
+
+    /// Ingest an authenticated 64-byte per-boot ephemeral X25519 rekey frame from `link_addr`.
+    ///
+    /// On a fresh `remote_boot_nonce` (initial connect or neighbor reboot after power outage):
+    /// - derives a brand-new forward-secure ephemeral `peer.link_key` via X25519 + cluster PSK,
+    /// - resets `peer.tx_seq` and `peer.rx_replay` so rebooted neighbors never hit replay lockout
+    ///   and never reuse XOF keystreams!
+    ///
+    /// Replayed Init frames carrying the SAME `remote_boot_nonce` do NOT reset `rx_replay`.
+    pub fn ingest_boot_rekey(
+        &mut self,
+        link_addr: [u8; 6],
+        wire: &[u8],
+    ) -> Result<Option<[u8; SUBWAY_REKEY_BYTES]>, SubwayError> {
+        if wire.len() < SUBWAY_REKEY_BYTES || wire[0..2] != REKEY_MAGIC {
+            return Err(SubwayError::BadMagic);
+        }
+        let mac_key = blake3_xof::derive_key("ayeos-subway-rekey-mac-v2", &self.default_link_key);
+        let expected = blake3_xof::keyed_hash(&mac_key, &wire[0..48]);
+        if !ct_eq(&expected[..16], &wire[48..64]) {
+            self.stats.auth_failures = self.stats.auth_failures.saturating_add(1);
+            return Err(SubwayError::AuthFailed);
+        }
+
+        let remote_station = wire[2];
+        if remote_station == 0 || remote_station == 0xFF || remote_station == self.station_tag {
+            return Err(SubwayError::UnknownPeer);
+        }
+        let is_response = (wire[3] & REKEY_FLAG_RESPONSE) != 0;
+        let mut remote_boot_nonce = [0u8; 8];
+        remote_boot_nonce.copy_from_slice(&wire[4..12]);
+        if remote_boot_nonce == [0u8; 8] {
+            return Err(SubwayError::AuthFailed);
+        }
+        if is_response && !ct_eq(&wire[12..16], &self.boot_nonce[0..4]) {
+            return Err(SubwayError::AuthFailed);
+        }
+        let mut remote_pub = [0u8; 32];
+        remote_pub.copy_from_slice(&wire[16..48]);
+        let shared = x25519_diffie_hellman(&self.boot_x25519_sk, &remote_pub).map_err(|_| {
+            self.stats.auth_failures = self.stats.auth_failures.saturating_add(1);
+            SubwayError::AuthFailed
+        })?;
+
+        let peer_idx = self
+            .peers
+            .iter()
+            .position(|p| p.link_addr == link_addr)
+            .ok_or(SubwayError::UnknownPeer)?;
+        let already_same_boot = self.peers[peer_idx].ephemeral_session_active
+            && ct_eq(&self.peers[peer_idx].remote_boot_nonce, &remote_boot_nonce);
+
+        if !already_same_boot {
+            let session_key = derive_ephemeral_session_key(
+                &self.default_link_key,
+                &shared,
+                self.station_tag,
+                self.boot_nonce,
+                remote_station,
+                remote_boot_nonce,
+            );
+            let peer = &mut self.peers[peer_idx];
+            peer.remote_station = remote_station;
+            peer.link_key = session_key;
+            peer.tx_seq = 0;
+            peer.rx_replay = ReplayWindow64::new();
+            peer.remote_boot_nonce = remote_boot_nonce;
+            peer.ephemeral_session_active = true;
+        }
+
+        if !is_response {
+            let mut echo = [0u8; 4];
+            echo.copy_from_slice(&remote_boot_nonce[0..4]);
+            Ok(Some(self.build_rekey_frame(true, echo)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether `slot` has completed per-boot ephemeral X25519 session rotation.
+    #[must_use]
+    pub fn boot_session_established(&self, slot: u8) -> bool {
+        self.peer_by_slot(slot).is_some_and(|p| p.ephemeral_session_active)
     }
 
     /// Advertise that THIS station knows how to reach a symbolic destination (e.g. `"google.com"`).
@@ -602,6 +790,8 @@ impl SubwayStation {
                     tx_seq: 0,
                     rx_replay: ReplayWindow64::new(),
                     link_key: self.default_link_key,
+                    remote_boot_nonce: [0u8; 8],
+                    ephemeral_session_active: false,
                 };
                 return Some(reused_slot);
             }
@@ -631,6 +821,8 @@ impl SubwayStation {
             tx_seq: 0,
             rx_replay: ReplayWindow64::new(),
             link_key: self.default_link_key,
+            remote_boot_nonce: [0u8; 8],
+            ephemeral_session_active: false,
         });
         Some(next_slot)
     }

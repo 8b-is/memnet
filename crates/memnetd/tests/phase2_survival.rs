@@ -3,7 +3,7 @@
 use memnet_core::transport::{LinkMetrics, MemNetLink, NeighborFrame, TransportMedium};
 use memnetd::daemon::{run_router_virus_survival_demo, SurvivalSummary};
 use memnetd::l2_frame::{decode_eth_l2_frame, encode_eth_l2_frame, ETHERTYPE_MEMNET_SUBWAY};
-use memnetd::modem::{AcousticFskLink, OpticalOokLink};
+use memnetd::modem::{AcousticBand, AcousticFskLink, OpticalOokLink};
 use memnetd::serial_link::CobsSerialPipe;
 use memnetd::udp_link::UdpNeighborLink;
 
@@ -89,4 +89,23 @@ fn live_four_node_router_virus_survival_demo_passes_all_invariants() {
     assert!(summary.freerider_bulk_denied);
     assert!(summary.freerider_lifeline_preserved);
     assert_eq!(summary.recovered_payload, b"MEMNET-LIVE: Router virus hit; meet at Solar Shed #3.");
+}
+
+#[test]
+fn acoustic_band_enforces_19khz_cap_and_rs96_64_survives_16_byte_echo_burst() {
+    // Audible is the default; 17-19 kHz near-ultrasonic allowed; 21 kHz rejected!
+    assert_eq!(AcousticFskLink::new().band(), AcousticBand::AudibleDefault);
+    assert!(AcousticBand::near_ultrasonic(17_500, 18_800).is_ok());
+    assert!(AcousticBand::near_ultrasonic(19_500, 21_000).is_err());
+
+    let mut payload64 = [0u8; 64];
+    payload64[..28].copy_from_slice(b"PAIRING-KEY-SWAP-AUDIBLE-RS!");
+    let mut wire96 = AcousticFskLink::encode_rs_interleaved_64(&payload64);
+    // Simulate a severe 16-byte room-echo wipe across the modulated frame!
+    for b in &mut wire96[10..26] {
+        *b ^= 0x5A;
+    }
+    let (recovered, fixed) = AcousticFskLink::decode_rs_interleaved_64(&wire96).unwrap();
+    assert_eq!(fixed, 16);
+    assert_eq!(recovered, payload64);
 }

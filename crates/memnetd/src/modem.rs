@@ -9,7 +9,41 @@
 use std::collections::VecDeque;
 
 use memnet_core::cobs::{cobs_open_frame, cobs_seal_frame, MAX_COBS_FRAME_PAYLOAD};
+use memnet_core::reed_solomon::{
+    deinterleave_96, interleave_96, rs96_64_decode, rs96_64_encode, RsError, RS_CODEWORD_BYTES,
+    RS_DATA_BYTES,
+};
 use memnet_core::transport::{LinkError, LinkMetrics, MemNetLink, NeighborFrame, TransportMedium};
+
+/// Minimum allowed near-ultrasonic acoustic carrier (`17 kHz`).
+pub const ACOUSTIC_NEAR_ULTRA_MIN_HZ: u16 = 17_000;
+/// Maximum allowed near-ultrasonic acoustic carrier (`19 kHz` — >19 kHz fails on many phone mics).
+pub const ACOUSTIC_NEAR_ULTRA_MAX_HZ: u16 = 19_000;
+
+/// Operating frequency band for [`AcousticFskLink`].
+///
+/// Audible is the safe default; near-ultrasonic mode is strictly clamped to `17–19 kHz`
+/// (rejecting `21 kHz` where consumer microphones roll off steeply).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcousticBand {
+    /// Default reliable audible BFSK pairing band (`1_000 Hz / 2_000 Hz`).
+    AudibleDefault,
+    /// Optional near-ultrasonic band strictly within `17_000..=19_000 Hz`.
+    NearUltrasonic { low_hz: u16, high_hz: u16 },
+}
+
+impl AcousticBand {
+    /// Construct a validated near-ultrasonic band (`17_000 <= low_hz < high_hz <= 19_000`).
+    pub const fn near_ultrasonic(low_hz: u16, high_hz: u16) -> Result<Self, LinkError> {
+        if low_hz < ACOUSTIC_NEAR_ULTRA_MIN_HZ
+            || high_hz > ACOUSTIC_NEAR_ULTRA_MAX_HZ
+            || low_hz >= high_hz
+        {
+            return Err(LinkError::LinkDown);
+        }
+        Ok(Self::NearUltrasonic { low_hz, high_hz })
+    }
+}
 
 /// Number of `i16` PCM samples per modulated bit at `8_000 Hz` (`1_000 bps` baseband).
 ///
@@ -26,15 +60,17 @@ const BASIS_BIT1: [i16; ACOUSTIC_SAMPLES_PER_BIT] =
 
 /// Acoustic BFSK baseband modem implementing [`MemNetLink`] over `i16` PCM buffers.
 pub struct AcousticFskLink {
+    band: AcousticBand,
     metrics: LinkMetrics,
     pcm_queue: VecDeque<Vec<i16>>,
 }
 
 impl AcousticFskLink {
-    /// Create a new acoustic chirp link (`8 kHz` integer BFSK, `128 B` default MTU).
+    /// Create a new acoustic chirp link (audible default, `128 B` MTU, pairing/backup use).
     #[must_use]
     pub fn new() -> Self {
         Self {
+            band: AcousticBand::AudibleDefault,
             metrics: LinkMetrics {
                 rssi_dbm: -72,
                 rtt_us: 95_000,
@@ -44,6 +80,36 @@ impl AcousticFskLink {
             },
             pcm_queue: VecDeque::new(),
         }
+    }
+
+    /// Active acoustic carrier band (defaults to [`AcousticBand::AudibleDefault`]).
+    #[must_use]
+    pub const fn band(&self) -> AcousticBand {
+        self.band
+    }
+
+    /// Switch carrier band (enforcing the `17–19 kHz` ceiling on near-ultrasonic mode).
+    pub fn set_band(&mut self, band: AcousticBand) {
+        self.band = band;
+    }
+
+    /// Encode a `64`-byte compact MemNet frame with `RS(96, 64)` FEC (32 parity bytes fixing any
+    /// 16 bad bytes) + `8×12` byte interleaving against room-echo multipath wipes.
+    #[must_use]
+    pub fn encode_rs_interleaved_64(data: &[u8; RS_DATA_BYTES]) -> [u8; RS_CODEWORD_BYTES] {
+        let cw = rs96_64_encode(data);
+        interleave_96(&cw)
+    }
+
+    /// Deinterleave and decode an `RS(96, 64)` acoustic frame, returning `(data64, fixed_bytes)`.
+    pub fn decode_rs_interleaved_64(
+        wire: &[u8; RS_CODEWORD_BYTES],
+    ) -> Result<([u8; RS_DATA_BYTES], usize), RsError> {
+        let mut cw = deinterleave_96(wire);
+        let fixed = rs96_64_decode(&mut cw)?;
+        let mut out = [0u8; RS_DATA_BYTES];
+        out.copy_from_slice(&cw[..RS_DATA_BYTES]);
+        Ok((out, fixed))
     }
 
     /// Modulate a byte slice into orthogonal `i16` PCM audio samples (zero floats).

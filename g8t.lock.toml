@@ -89,4 +89,6 @@ fallback_oracle = "portable #![no_std] slicing-by-4 IEEE CRC-32 verified against
 #   4. cobs_frame_encode_len: (&[u8])->u32
 #      Consistent Overhead Byte Stuffing exact encoded length / framing for USB/Serial/UART links.
 #   5. lora_time_on_air_us: (u32,u8,u8,u8)->u32
-#      Pure-integer Semtech SX126x/SX127x LoRa airtime estimator in microseconds for duty-cycle budgeting.
+#      Pure-integer ceiling-rounded Semtech SX126x/SX127x LoRa airtime estimator in microseconds.
+#   6. gf256_mul: (u8,u8)->u8
+#      GF(2^8) multiplication (poly 0x11D) powering RS(96,64) FEC; exhaustively checkable over all 65,536 pairs.

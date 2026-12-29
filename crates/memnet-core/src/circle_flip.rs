@@ -30,6 +30,8 @@ use crate::resource_exchange::WorkloadPriority;
 pub const MAX_CIRCLE_FLIP_HOPS: u8 = MAX_COMMUNITY_HOPS;
 /// Outer Flip v2 wire discriminator (`5c 0f`).
 pub const FLIP2_MAGIC: [u8; 2] = [0x5c, 0x0f];
+/// Canonical Ring-0 alias for [`FLIP2_MAGIC`] (`[0x5C, 0x0F]`) on EtherType `0x8B08`.
+pub const CIRCLE_FLIP_MAGIC: [u8; 2] = FLIP2_MAGIC;
 /// Inner Circle blob magic (`"CF"`).
 pub const CIRCLE_BLOB_MAGIC: [u8; 2] = *b"CF";
 pub const CIRCLE_BLOB_VERSION: u8 = 2;
@@ -41,6 +43,8 @@ pub const HOP_OVERHEAD_BYTES: usize = 2 + 16 + HOP_HDR_BYTES + 16;
 pub const CIRCLE_BLOB_HDR_BYTES: usize = 38;
 pub const CIRCLE_BLOB_MAC_BYTES: usize = 16;
 pub const AUTHOR_PUBKEY_BYTES: usize = 32;
+/// Per-author asymmetric signature length (Ed25519 = 64 bytes).
+pub const AUTHOR_SIG_BYTES: usize = 64;
 /// Maximum chunk plaintext size (C64 bounded).
 pub const MAX_CHUNK_PLAIN_BYTES: usize = 1_024;
 /// Maximum total object size for multi-chunk sealing (`16 KiB`).
@@ -75,6 +79,8 @@ impl InnerMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CircleFlipError {
     Authentication,
+    InvalidAuthorSignature,
+    AuthorMismatch,
     InvalidHeader,
     InvalidChunkSize,
     ExpiredTtl,
@@ -83,6 +89,28 @@ pub enum CircleFlipError {
     RevokedEpoch,
     HashMismatch,
     MalformedBlob,
+}
+
+/// Zero-dependency pluggable per-author asymmetric signer (e.g. Ed25519 in AyeOS / `memnetd`).
+///
+/// Prevents any Circle insider holding the shared symmetric `CircleKey.secret` from spoofing
+/// another member's `author_pubkey` on emergency alerts or signed objects.
+pub trait CircleAuthorSigner {
+    /// Signer's 32-byte public identity key.
+    fn author_pubkey(&self) -> [u8; 32];
+    /// Produce a 64-byte asymmetric signature over `transcript`.
+    fn sign_circle_transcript(&self, transcript: &[u8]) -> [u8; AUTHOR_SIG_BYTES];
+}
+
+/// Zero-dependency pluggable per-author asymmetric verifier (`ed25519_dalek::verify_strict` in AyeOS).
+pub trait CircleAuthorVerifier {
+    /// Verify a 64-byte signature over `transcript` under `author_pubkey`.
+    fn verify_circle_transcript(
+        &self,
+        author_pubkey: &[u8; 32],
+        transcript: &[u8],
+        sig: &[u8; AUTHOR_SIG_BYTES],
+    ) -> bool;
 }
 
 /// Epoch-scoped Circle encryption key bound to a 32-byte `AYECAUT1` `circle_id`.
@@ -151,10 +179,28 @@ impl CircleKeyRing {
         Self { keys: Vec::new(), floors: Vec::new() }
     }
 
+    /// Number of installed epoch-scoped Circle keys.
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Number of tracked Circle revocation floors.
+    #[must_use]
+    pub fn circle_count(&self) -> usize {
+        self.floors.len()
+    }
+
     /// Current monotonic revocation floor for `circle_id`, if tracked.
     #[must_use]
     pub fn min_epoch(&self, circle_id: &[u8; 32]) -> Option<u64> {
         self.floors.iter().find(|(cid, _)| cid == circle_id).map(|(_, f)| *f)
+    }
+
+    /// Read-only slice of installed Circle keys.
+    #[must_use]
+    pub fn keys(&self) -> &[CircleKey] {
+        &self.keys
     }
 
     /// Install a [`CircleKey`] and raise `circle_id`'s monotonic revocation floor to at least `min_epoch`.
@@ -345,6 +391,92 @@ pub struct ChunkManifest {
     pub root_hash: [u8; 32],
     pub total_plain_bytes: u32,
     pub chunk_hashes: Vec<[u8; 32]>,
+}
+
+/// Per-author signed manifest preventing Circle insiders from spoofing another member's identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedChunkManifest {
+    pub circle_id: [u8; 32],
+    pub epoch: u64,
+    pub author_pubkey: [u8; 32],
+    pub author_sig: [u8; AUTHOR_SIG_BYTES],
+    pub manifest: ChunkManifest,
+}
+
+/// Deterministic signing transcript binding `(circle_id, epoch, author_pubkey, root_hash, total_len)`.
+#[must_use]
+pub fn circle_author_signing_transcript(
+    circle_id: &[u8; 32],
+    epoch: u64,
+    author_pubkey: &[u8; 32],
+    root_hash: &[u8; 32],
+    total_plain_bytes: u32,
+) -> [u8; 32] {
+    let mut h = Hasher::new();
+    h.update(b"memnet-circle-author-sig-v2");
+    h.update(circle_id);
+    h.update(&epoch.to_le_bytes());
+    h.update(author_pubkey);
+    h.update(root_hash);
+    h.update(&total_plain_bytes.to_le_bytes());
+    h.finalize()
+}
+
+/// Seal `object` into Circle-encrypted chunks AND sign the manifest under `signer`'s
+/// asymmetric author key so no other Circle member can impersonate `signer`.
+pub fn chunk_and_seal_circle_signed<S: CircleAuthorSigner>(
+    circle_key: &CircleKey,
+    signer: &S,
+    object: &[u8],
+    chunk_size: usize,
+    nonce_seed: [u8; 32],
+) -> Result<(SignedChunkManifest, Vec<SealedCircleBlob>), CircleFlipError> {
+    let author_pubkey = signer.author_pubkey();
+    let (manifest, blobs) =
+        chunk_and_seal_circle(circle_key, &author_pubkey, object, chunk_size, nonce_seed)?;
+    let transcript = circle_author_signing_transcript(
+        &circle_key.circle_id,
+        circle_key.epoch,
+        &author_pubkey,
+        &manifest.root_hash,
+        manifest.total_plain_bytes,
+    );
+    let author_sig = signer.sign_circle_transcript(&transcript);
+    Ok((
+        SignedChunkManifest {
+            circle_id: circle_key.circle_id,
+            epoch: circle_key.epoch,
+            author_pubkey,
+            author_sig,
+            manifest,
+        },
+        blobs,
+    ))
+}
+
+/// Verify asymmetric per-author signature, verify Circle revocation floor & chunk hashes,
+/// confirm every chunk's inner `author_pubkey` matches `signed.author_pubkey`, and return plaintext.
+pub fn reassemble_and_open_circle_verified<V: CircleAuthorVerifier>(
+    signed: &SignedChunkManifest,
+    raw_chunks: &[&[u8]],
+    ring: &CircleKeyRing,
+    verifier: &V,
+) -> Result<([u8; 32], Vec<u8>), CircleFlipError> {
+    let transcript = circle_author_signing_transcript(
+        &signed.circle_id,
+        signed.epoch,
+        &signed.author_pubkey,
+        &signed.manifest.root_hash,
+        signed.manifest.total_plain_bytes,
+    );
+    if !verifier.verify_circle_transcript(&signed.author_pubkey, &transcript, &signed.author_sig) {
+        return Err(CircleFlipError::InvalidAuthorSignature);
+    }
+    let (inner_author, plain) = reassemble_and_open_circle(&signed.manifest, raw_chunks, ring)?;
+    if !ct_eq(&inner_author, &signed.author_pubkey) {
+        return Err(CircleFlipError::AuthorMismatch);
+    }
+    Ok((inner_author, plain))
 }
 
 /// Split `object` into `chunk_size` pieces (`16..=MAX_CHUNK_PLAIN_BYTES`), seal each for

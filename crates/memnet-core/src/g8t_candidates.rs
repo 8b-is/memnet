@@ -114,12 +114,14 @@ pub const fn lora_time_on_air_us(
     if sf < 5 || sf > 12 || bw_khz == 0 || cr_denom_minus_4 < 1 || cr_denom_minus_4 > 4 {
         return 0;
     }
-    // Symbol duration: T_sym_us = (2^SF * 1000) / bw_khz
-    let sym_us: u64 = ((1u64 << sf) * 1_000) / (bw_khz as u64);
+    // Symbol duration rounded UP (ceil, never truncated down — per RF compliance):
+    // T_sym_us = ceil((2^SF * 1000) / bw_khz)
+    let bw = bw_khz as u64;
+    let sym_us: u64 = ((1u64 << sf) * 1_000).div_ceil(bw);
     let de: u64 = if sym_us >= 16_000 { 1 } else { 0 };
 
-    // Preamble = 8 + 4.25 = 12.25 symbols -> (49 * sym_us) / 4
-    let preamble_us: u64 = (49 * sym_us) / 4;
+    // Preamble = 8 + 4.25 = 12.25 symbols -> ceil((49 * sym_us) / 4)
+    let preamble_us: u64 = (49 * sym_us).div_ceil(4);
 
     // Semtech payload symbol count:
     // n_payload = 8 + max(ceil((8*PL - 4*SF + 28 + 16) / (4*(SF - 2*DE))) * (CR + 4), 0)
@@ -138,4 +140,27 @@ pub const fn lora_time_on_air_us(
     } else {
         total_us as u32
     }
+}
+
+/// Branchless-friendly Russian-peasant multiplication in `GF(2^8)` with primitive
+/// polynomial `x^8 + x^4 + x^3 + x^2 + 1` (`0x11D`) (`(u8,u8)->u8`).
+///
+/// Harvested `g8t.is` Candidate #6 (exhaustively checkable across all `65,536` `(u8, u8)` inputs).
+#[must_use]
+pub const fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut acc: u8 = 0;
+    let mut i: u8 = 0;
+    while i < 8 {
+        if (b & 1) != 0 {
+            acc ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1D;
+        }
+        b >>= 1;
+        i += 1;
+    }
+    acc
 }
