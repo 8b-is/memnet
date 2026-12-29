@@ -64,11 +64,11 @@ Hard engineering invariants enforced at compile time:
 
 | Layer / Platform | Status | Notes |
 | --- | --- | --- |
-| `crates/memnet-core` protocol core (`#![no_std]`, zero-float, zero-unsafe) | `[VERIFIED]` | Tested on host (`x86_64-unknown-linux-gnu`) and compiled bare-metal for `x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, and `riscv32imafc-unknown-none-elf` |
+| `crates/memnet-core` protocol core (`#![no_std]`, zero-float, zero-unsafe) | `[VERIFIED]` | Tested on host and compiled bare-metal for `x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, and `riscv32imafc-unknown-none-elf` |
+| `crates/memnetd` cross-platform neighbor daemon (`UDP`, `L2 0x8B08` codec, `COBS` serial, zero-float Acoustic BFSK & Optical OOK modems, `demo-survival` CLI) | `[VERIFIED]` | Zero-float, zero-unsafe, zero external deps; cross-checked for Linux (`gnu` + static `musl` + `aarch64`) and Windows (`x86_64-pc-windows-gnu`) |
+| `crates/memnet-c-abi` ESP32 / Arduino C-ABI `staticlib` + `memnet_core.h` + `.ino` sketch | `[VERIFIED]` | Compiles `#![no_std]` on `riscv32imafc-unknown-none-elf` (ESP32-C3/C6) + host C-ABI tests |
 | Root `memnet` crate + Node/Python `SoulSig` SDKs (fail-closed seed validation) | `[VERIFIED]` | Cross-language interop + legacy public seed rejection verified |
-| `g8t.is` Crown pinning (`splitmix64`, `clamp_i64`, `ospop_dolma_bloom_probe_mask_u64`, `ilog2_1p_q4`) | `[VERIFIED]` | Pinned with BLAKE3 equivalence digests in `g8t.lock.toml` |
-| AyeOS Ring-0 live wiring (`ayeos-kernel` NIC/USB4/Wi-Fi -> `MemNetLink`) | `[IN PROGRESS]` | Core modules merged in AyeOS Phase 1 worktree; Ring-0 dispatch wiring next |
-| `memnetd` user-space daemon + drivers (Linux `AF_PACKET`/TUN, macOS `utun`/AWDL, Windows Npcap/WinTUN) | `[PROPOSED]` | Next phase built directly on `crates/memnet-core::transport::MemNetLink` |
-| ESP32 (`esp-now` / LoRa SX1262) & Arduino C-ABI bridge | `[PROPOSED]` | `memnet-core` already compiles for `riscv32imafc-unknown-none-elf` |
-| Acoustic chirp & Optical light modems (DSP framing + FEC) | `[PROPOSED]` | Framed via `TransportMedium::{AcousticChirp, OpticalLight}`; RF/signal framing parameters under review with Joe Miller |
-| Publishing new harvested leaf capsules to `g8t.is` | `[PROPOSED]` | 5 open candidates cataloged in `g8t.lock.toml` pending `id1.is` Bearer auth |
+| `g8t.is` Crown pinning (`splitmix64`, `clamp_i64`, `ospop_dolma_bloom_probe_mask_u64`, `ilog2_1p_q4`, `crc32`) | `[VERIFIED]` | 5 Crowns pinned with BLAKE3 equivalence digests in `g8t.lock.toml` |
+| 5 harvested `g8t.is` leaf integer capsules (`crates/memnet-core/src/g8t_candidates.rs`) | `[VERIFIED LOCALLY]` | Ready to publish to `https://g8t.is` once `id1.is` Bearer verification endpoint is reachable |
+| AyeOS Ring-0 live wiring (`ayeos-kernel` `memnet_exchange`, `memnet_subway`, `memnet_circle_cache`) | `[VERIFIED IN AYEOS WORKTREE]` | Wired on `agy/memnet-core-phase1` (bare-metal `x86_64` verified; awaiting owner review for fleet rollout) |
+| Physical NIC raw sockets (`AF_PACKET`/WinTUN/utun), ESP-NOW/SX1262 radio HAL, physical speaker/mic & LED/camera I/O | `[PROPOSED]` | Next hardware-driver layer plugging directly into `memnet_core::transport::MemNetLink` and Joe Miller's RF framing guidance |

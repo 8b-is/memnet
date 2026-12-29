@@ -10,8 +10,10 @@
 //! the `g8t.is` Crown capsule [`ilog2_1p_q4`]
 //! (`id: 539985bf48ce0e5110f9f306d45aef8c`, `sample_and_boundary80`).
 
+#[cfg(feature = "alloc")]
 use alloc::collections::VecDeque;
 
+#[cfg(feature = "alloc")]
 use crate::flip_router::TransportKind;
 
 /// Maximum wire payload carried inside a single [`NeighborFrame`].
@@ -114,6 +116,7 @@ impl TransportMedium {
 
     /// Map this medium into the compact [`TransportKind`] carried in
     /// `flip_router` / `circle_flip` hop headers.
+    #[cfg(feature = "alloc")]
     #[must_use]
     pub const fn to_flip_transport_kind(self) -> TransportKind {
         match self {
@@ -295,6 +298,7 @@ pub fn select_best_neighbor_link<L: MemNetLink>(
 
 /// Bounded in-memory loopback [`MemNetLink`] for deterministic simulation,
 /// bare-metal self-tests, and multi-medium failover verification.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug)]
 pub struct LoopbackLink {
     medium: TransportMedium,
@@ -303,6 +307,7 @@ pub struct LoopbackLink {
     capacity: usize,
 }
 
+#[cfg(feature = "alloc")]
 impl LoopbackLink {
     /// Create a loopback link with default bounded queue capacity (`32` frames).
     #[must_use]
@@ -316,6 +321,7 @@ impl LoopbackLink {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl MemNetLink for LoopbackLink {
     fn medium(&self) -> TransportMedium {
         self.medium
@@ -361,6 +367,7 @@ mod tests {
         assert_eq!(ilog2_1p_q4(u64::MAX), 255);
     }
 
+    #[cfg(feature = "alloc")]
     #[test]
     fn loopback_rejects_oversized_and_down_link() {
         let mut link = LoopbackLink::new(

@@ -11,6 +11,10 @@ homepage = "https://g8t.is"
 keywords = ["memnet", "no-std", "mesh", "dtn", "blake3"]
 categories = ["no-std", "network-programming", "cryptography"]
 
+[features]
+default = ["alloc"]
+alloc = []
+
 [dependencies]
 
 [lints.clippy]

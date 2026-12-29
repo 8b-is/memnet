@@ -33,17 +33,28 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::float_arithmetic)]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
 pub mod blake3_xof;
+#[cfg(feature = "alloc")]
 pub mod circle_flip;
+pub mod cobs;
 pub mod community_lifeline;
+pub mod crowns;
+#[cfg(feature = "alloc")]
 pub mod flip_router;
+pub mod g8t_candidates;
+#[cfg(feature = "alloc")]
 pub mod memnet_cache;
+#[cfg(feature = "alloc")]
 pub mod reciprocity;
 pub mod replay;
+#[cfg(feature = "alloc")]
 pub mod resource_exchange;
+#[cfg(feature = "alloc")]
 pub mod subway;
+#[cfg(feature = "alloc")]
 pub mod subway_dns;
 pub mod transport;
 pub mod x25519_pure;

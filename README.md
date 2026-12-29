@@ -11,30 +11,34 @@ If a global router virus or ISP blackout hits tomorrow, MemNet keeps neighboring
 
 | Component | Path | Status | Guarantees |
 | --- | --- | --- | --- |
-| **MemNet Core** (`memnet-core`) | [`crates/memnet-core`](crates/memnet-core) | `[VERIFIED]` | `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`, zero deps; Circle Flip v2, Reciprocity Priority + 1% Emergency Lifeline, Read-Renewing BLAKE3 Cache, `MemNetLink` multi-medium failover |
-| **g8t.is Crown Pins** | [`g8t.lock.toml`](g8t.lock.toml) | `[VERIFIED]` | Pins `splitmix64`, `clamp_i64`, `ospop_dolma_bloom_probe_mask_u64`, `ilog2_1p_q4` (`advisory_only = true`, `authorizes_device_install = false`) |
+| **MemNet Core** (`memnet-core`) | [`crates/memnet-core`](crates/memnet-core) | `[VERIFIED]` | `#![no_std]`, `#![forbid(unsafe_code)]`, `#![deny(clippy::float_arithmetic)]`, zero deps; Circle Flip v2, Reciprocity Priority + 1% Emergency Lifeline, Read-Renewing BLAKE3 Cache, COBS+CRC32, `MemNetLink` multi-medium failover, 5 harvested `g8t.is` leaf capsules |
+| **Neighbor Daemon** (`memnetd`) | [`crates/memnetd`](crates/memnetd) | `[VERIFIED]` | Zero-float, zero-unsafe, zero-dep cross-platform daemon (Linux, Windows, macOS): real OS UDP neighbor links, Ethernet L2 `0x8B08` codec, USB/Serial COBS stream, Acoustic BFSK & Optical Manchester OOK modems, live `memnetd demo-survival` 4-node proof |
+| **ESP32 / Arduino C-ABI** (`memnet-c-abi`) | [`crates/memnet-c-abi`](crates/memnet-c-abi) | `[VERIFIED]` | `#![no_std]` zero-float `staticlib` + [`memnet_core.h`](crates/memnet-c-abi/include/memnet_core.h) + [`arduino_memnet_node.ino`](crates/memnet-c-abi/examples/arduino_memnet_node.ino); compiles clean on `riscv32imafc-unknown-none-elf` (ESP32-C3/C6) |
+| **g8t.is Crown Pins** | [`g8t.lock.toml`](g8t.lock.toml) | `[VERIFIED]` | Pins 5 Crowns (`splitmix64`, `clamp_i64`, `ospop_dolma_bloom_probe_mask_u64`, `ilog2_1p_q4`, `crc32`) (`advisory_only = true`, `authorizes_device_install = false`) |
 | **MemNet Wave / SoulSig Crate** (`memnet`) | [`src/`](src/) | `[VERIFIED]` | 32-bit Ayevn Wave Tokens, MTU-aware coalescing, fail-closed `SoulIdentity` |
 | **Node.js & Python SDKs** | [`sdk/js`](sdk/js), [`sdk/python`](sdk/python) | `[VERIFIED]` | Byte-for-byte Rust interop; fail-closed rejection of missing, short, low-entropy, or legacy public cluster seeds |
 | **Architecture & Roadmap** | [`docs/MEMNET_CORE_ARCHITECTURE.md`](docs/MEMNET_CORE_ARCHITECTURE.md) | `[VERIFIED]` | Full wire contract, router-virus survival diagram, and AyeOS / Linux / Windows / macOS / ESP32 / Arduino roadmap |
-| **OS Drivers & Hardware Modems** (`memnetd`, ESP32, Arduino, Acoustic/Optical) | Roadmap | `[PROPOSED]` | Built on `memnet_core::transport::MemNetLink`; `memnet-core` bare-metal targets (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`, `riscv32imafc-unknown-none-elf`) compile clean today |
+| **Hardware Radio / Raw NIC Bindings** (`AF_PACKET`, WinTUN/Npcap, ESP-NOW/SX1262 hardware HAL, audio/LED hardware I/O) | Roadmap | `[PROPOSED]` | Protocol codecs & OS/ESP32 cross-builds verified; physical radio/NIC/audio I/O hooks next |
 
 ### Quick Verification
 
 ```bash
-# Run full workspace test suite (memnet-core + memnet + Node/Python cross-language interop)
+# Run full workspace test suite (memnet-core + memnetd + memnet-c-abi + memnet + Node/Python interop)
 cargo test --workspace
 
-# Strict zero-float & zero-warning lint on memnet-core
-cargo clippy -p memnet-core --all-targets -- -D warnings
+# Run the live 4-node OS router-virus survival proof
+cargo run -p memnetd -- demo-survival
 
-# Bare-metal #![no_std] checks (AyeOS x86_64, ARM64, and ESP32 RISC-V)
+# Strict zero-float & zero-warning lint
+cargo clippy -p memnet-core -p memnetd -p memnet-c-abi --all-targets -- -D warnings
+
+# Cross-platform bare-metal & OS checks (AyeOS x86_64/ARM64, zero-alloc ESP32 staticlib, Windows, static Linux)
 cargo check -p memnet-core --target x86_64-unknown-none
 cargo check -p memnet-core --target aarch64-unknown-none-softfloat
-cargo check -p memnet-core --target riscv32imafc-unknown-none-elf
-
-# Run standalone Node.js and Python SDK suites
-node --test sdk/js/memnet.test.mjs
-PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python
+cargo check -p memnet-core --no-default-features --target riscv32imafc-unknown-none-elf
+cargo build --release -p memnet-c-abi --target riscv32imafc-unknown-none-elf
+cargo check -p memnetd --target x86_64-pc-windows-gnu
+cargo check -p memnetd --target x86_64-unknown-linux-musl
 ```
 
 ---

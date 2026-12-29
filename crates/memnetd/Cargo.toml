@@ -1,0 +1,16 @@
+[package]
+name = "memnetd"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Hue <hue@8b.is>", "8b-is Family <aye@8b.is>"]
+description = "Cross-platform MemNet neighbor daemon (Linux, Windows, macOS) with UDP, Ethernet L2 0x8B08, USB/Serial COBS, Acoustic FSK, and Optical OOK MemNetLink adapters."
+license = "MIT OR Apache-2.0"
+repository = "https://git.8s.is/8b-is/memnet"
+homepage = "https://g8t.is"
+
+[dependencies]
+memnet-core = { path = "../memnet-core" }
+
+[lints.clippy]
+float_arithmetic = "deny"

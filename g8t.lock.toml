@@ -63,8 +63,21 @@ output_digest_blake3 = "7726ce57c2431f3717d392b13074dea7"
 integrated_in = "crates/memnet-core/src/transport.rs"
 fallback_oracle = "portable #![no_std] const fn Q4 log2(1+v) used in LinkMetrics::score_q16 and verified in transport_trait tests"
 
-# Open g8t.is leaf capsule candidates harvested from MemNet Core (ready to
-# challenge/publish to https://g8t.is once id1.is Bearer auth is configured):
+[[capsule]]
+name = "crc32"
+id = "075e67d06ade2f4d8c620e43d169fa82"
+domain = "8c-chat-x86_64"
+signature = "(&[u8])->u32"
+evidence_level = "sample_and_boundary80"
+is_crown = true
+boundary_digest_blake3 = "c35776116fc37ada61573d481661b65c2a9fa74407eee9683bcb7b339d8a310a"
+output_digest_blake3 = "cc409111601b05d07b7e107fbb8390e3"
+integrated_in = "crates/memnet-core/src/cobs.rs"
+fallback_oracle = "portable #![no_std] slicing-by-4 IEEE CRC-32 verified against 0xCBF43926 in g8t_and_cobs and c_abi_roundtrip tests"
+
+# Open g8t.is leaf capsule candidates implemented & tested locally in
+# `crates/memnet-core/src/g8t_candidates.rs` (ready to challenge/publish to
+# https://g8t.is once id1.is Bearer auth is reachable):
 #
 #   1. memnet_reciprocity_eviction_rank: (i64,u64,u32)->u64
 #      Deterministic cache eviction rank combining reciprocity balance, age_ms,
